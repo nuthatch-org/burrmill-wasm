@@ -29,7 +29,7 @@ function serve(finalized) {
       const [f, t] = [Number(BigInt(params[0].fromBlock)), Number(BigInt(params[0].toBlock))];
       result = fixture.logs.filter((l) => Number(BigInt(l.blockNumber)) >= f && Number(BigInt(l.blockNumber)) <= t);
     } else throw new Error(method);
-    return { ok: true, status: 200, json: async () => ({ jsonrpc: "2.0", id, result }) };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }));
   };
 }
 const table = Object.keys(fixture.sealed)[0];

@@ -127,12 +127,14 @@ async function add() {
   try {
     const rpc = $("rpc").value.trim();
     status("Asking the RPC for the chain…");
-    const id = await chainId(rpc);
+    const second = $("second").value.trim();
+    const id = await chainId(rpc, fetch, second);
     if (id !== chain().id) throw new Error(`that RPC is chain ${id}, not ${chain().label} (${chain().id})`);
     status("Resolving the ABI: proxy slots, then Sourcify…");
     const start = $("start").value.trim();
     const c = await resolveContract({
       rpc,
+      second,
       id,
       address,
       alias: $("alias").value.trim(),
@@ -211,7 +213,7 @@ async function example() {
       $("chain").onchange();
     }
     status("Asking the RPC for the head…");
-    const head = await blockNumber($("rpc").value.trim());
+    const head = await blockNumber($("rpc").value.trim(), fetch, $("second").value.trim());
     $("address").value = EXAMPLE.address;
     $("alias").value = EXAMPLE.alias;
     $("start").value = String(head - EXAMPLE.back);
@@ -271,6 +273,8 @@ function indexIt() {
   worker.onmessage = ({ data: m }) => {
     if (m.type === "progress") {
       $("progress").textContent = `Sealed through ${m.through} of ${m.finalized}: ${m.logs} logs, ${m.segments} segments, ${(m.ms / 1000).toFixed(1)} s`;
+    } else if (m.type === "waiting") {
+      $("progress").textContent = `Waiting on a busy RPC (${m.reason}). It will resume from block ${m.from} on its own.`;
     } else if (m.type === "indexed") {
       $("index").disabled = false;
       $("index").textContent = "Index again";

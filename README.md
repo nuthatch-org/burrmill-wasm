@@ -88,6 +88,7 @@ speaks HTTP/1.1, six connections, which understates parallel fetching against R2
 ```
 brew install llvm          # zstd-sys needs a clang with the WebAssembly backend; Apple's has none
 scripts/build.sh           # pkg/web and pkg/node; BURRMILL=<path> builds against a local burrmill
+yatr rpc-gate              # the builder against a stub RPC that hangs, throttles and fails
 node bench/node.mjs data/alloc
 node bench/duckdb.mjs data/alloc   # after npm install in bench/duckdb
 cargo run --release --example native -- data/alloc

@@ -10,12 +10,14 @@ const WINDOW = 20000;
 // A window is cut short at this many logs: its logs, rows and their JSON are all held at once, and a
 // busy contract's 20,000 blocks were more than a JavaScript string can hold (nuthatch #2234).
 const WINDOW_LOGS = 20000;
+// How long a backfill waits on a busy RPC without sealing another window before it stops.
+const STALL = 600_000;
 
 // `files` is the nest as path to text; `from` its first block, `ceiling` the last it may seal.
 // `progress(event)` hears each window.
-export async function backfill({ w, files, from, rpc, second, span = 1800, ceiling = Infinity, store, progress = () => {}, log = () => {} }) {
+export async function backfill({ w, files, from, rpc, second, span = 1800, ceiling = Infinity, store, progress = () => {}, waiting, log = () => {} }) {
   const state = begin({ w, files, from, span, store });
-  await advance(state, { rpc, second, ceiling, progress, log });
+  await advance(state, { rpc, second, ceiling, progress, waiting, log });
   return state;
 }
 
@@ -43,10 +45,29 @@ export function begin({ w, files, from, span = 1800, store }) {
 
 // Seal from where `state` stopped to the block both RPCs call finalized (at most `ceiling`). Answers
 // whether anything new was sealed. Called again as finality advances.
-export async function advance(state, { rpc, second, ceiling = Infinity, progress = () => {}, log = () => {} }) {
+export async function advance(state, { rpc, second, ceiling = Infinity, stall = STALL, progress = () => {}, waiting = () => {}, log = () => {} }) {
   const t0 = Date.now();
+  const spent = state.ms;
+  // Asks again after a busy RPC outlasts one request's patience. Nothing in `state` moves until a
+  // window is agreed, so asking again resumes after the last one that was.
+  let moved = t0;
+  const patiently = async (what) => {
+    for (let n = 0; ; n++) {
+      try { return await what(); } catch (e) {
+        const pause = Math.min(30_000, 2000 * 2 ** n);
+        if (!e.transient) throw e;
+        if (Date.now() - moved + pause > stall) {
+          // Following asks again by itself, so only a backfill says it stopped.
+          if (!stall) throw e;
+          throw new Error(`stopped after ${Math.round((Date.now() - moved) / 1000)} s with nothing new sealed: ${e.message}`, { cause: e });
+        }
+        waiting({ from: state.sealedTo + 1, reason: e.message });
+        await new Promise((res) => setTimeout(res, pause));
+      }
+    }
+  };
   // Both RPCs' finalized block, which must carry one hash; agreement on logs is checked per window.
-  const head = await agreedFinalized({ a: rpc, b: second, floor: state.sealedTo });
+  const head = await patiently(() => agreedFinalized({ a: rpc, b: second, floor: state.sealedTo }));
   if (head.reason) {
     // Once following, a finalized block that has not moved yet is the usual answer, not a failure.
     if (state.followed && /nothing past/.test(head.reason)) return false;
@@ -55,10 +76,13 @@ export async function advance(state, { rpc, second, ceiling = Infinity, progress
   const finalized = Math.min(head.ceiling, ceiling);
   state.finalized = finalized;
   const before = state.sealedTo;
+  // Narrowing on silence ends with the stall too, or a dead RPC is halved down to one block first.
+  const bound = (since) => ({ since, stall: stall || STALL });
   for (let next = state.sealedTo + 1; next <= finalized; ) {
-    const tail = await fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, log });
+    const tail = await patiently(() => fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, ...bound(moved), log }));
     const end = tail.to;
-    const agreed = await agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end });
+    const fetched = Date.now();
+    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end, ...bound(fetched) }));
     if (agreed.reason) throw new Error(agreed.reason);
     state.logs += tail.logs;
     state.sealer.push(JSON.stringify(tail.rows));
@@ -82,7 +106,8 @@ export async function advance(state, { rpc, second, ceiling = Infinity, progress
     const through = state.sealer.watermark();
     for (const t of Object.keys(state.pending)) state.pending[t] = state.pending[t].filter((r) => JSON.parse(r).block_number > through);
     next = end + 1;
-    state.ms += Date.now() - t0;
+    moved = Date.now();
+    state.ms = spent + Date.now() - t0;
     progress({ through: end, finalized, logs: state.logs, segments: count(state.manifest), ms: state.ms });
   }
   state.followed = true;

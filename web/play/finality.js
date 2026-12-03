@@ -2,25 +2,26 @@
 // only when two independent RPCs both call it finalized, give it the same hash, and return the same
 // logs, block hashes and timestamps included, for every block up to it. Nothing here is authenticated;
 // it is agreement.
-import { headerTimes, one, refusedRange } from "./tail.js";
+import { headerTimes, one, refusedRange, spans } from "./tail.js";
 
 const hex = (n) => `0x${n.toString(16)}`;
 const num = (h) => Number(BigInt(h));
 const header = (rpc, tag) => one(rpc, "eth_getBlockByNumber", [typeof tag === "number" ? hex(tag) : tag, false]);
 
-async function getLogs(rpc, filter, from, to) {
+async function getLogs(rpc, filter, from, to, bound) {
   const out = [];
   let next = from;
   // Asked as the first RPC asks it, a window at a time: one call for the whole range is what slow
   // and capped endpoints time out on.
-  let size = Math.min(to - from + 1, 2000);
+  const ask = spans(Math.min(to - from + 1, 2000), bound);
   while (next <= to) {
-    const end = Math.min(to, next + size - 1);
+    const end = Math.min(to, next + ask.size - 1);
     try {
       out.push(...(await one(rpc, "eth_getLogs", [{ ...filter, fromBlock: hex(next), toBlock: hex(end) }])));
       next = end + 1;
+      ask.answered();
     } catch (e) {
-      if (refusedRange(e, end - next + 1)) { size = Math.floor((end - next + 1) / 2); continue; }
+      if (refusedRange(e, end - next + 1)) { ask.refused(e, end - next + 1); continue; }
       throw e;
     }
   }
@@ -63,8 +64,8 @@ export async function agreedFinalized({ a, b, floor }) {
 
 /// `ceiling`, or the block before the first in `(floor, ceiling]` for which `b` does not return
 /// exactly `logs`, or gives another timestamp than `times` (block to unix seconds, as sealed).
-export async function agreedLogs({ b, logs, times = {}, filter, floor, ceiling }) {
-  const got = await getLogs(b, filter, floor + 1, ceiling);
+export async function agreedLogs({ b, logs, times = {}, filter, floor, ceiling, since, stall }) {
+  const got = await getLogs(b, filter, floor + 1, ceiling, { since, stall });
   const ours = byBlock(logs, floor, ceiling);
   const theirs = byBlock(got, floor, ceiling);
   const blocks = [...new Set([...ours.keys(), ...theirs.keys()])].sort((x, y) => x - y);

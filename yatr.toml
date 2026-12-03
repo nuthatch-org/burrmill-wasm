@@ -47,6 +47,13 @@ depends = ["build"]
 run = ["node scripts/check-pkg.mjs"]
 no_cache = true
 
+# The builder's modules against a stub RPC that hangs, throttles and fails; about four minutes.
+[tasks.rpc-gate]
+desc = "The builder's RPC handling against a stub that hangs, throttles and fails"
+depends = ["build"]
+run = ["node --test bench/rpc-gate.test.mjs"]
+no_cache = true
+
 # Network (Helios, a beacon checkpoint) and sibling nuthatch builds.
 [tasks.play]
 desc = "Assemble the playground into dist/play (does not deploy)"
@@ -60,6 +67,6 @@ foreground = true
 run = ["node web/server.mjs"]
 
 [tasks.ci]
-desc = "Before a deploy: fmt-check, lint, test, build, check-pkg"
-depends = ["fmt-check", "lint", "test", "check-pkg"]
+desc = "Before a deploy: fmt-check, lint, test, build, check-pkg, rpc-gate"
+depends = ["fmt-check", "lint", "test", "check-pkg", "rpc-gate"]
 run = []
