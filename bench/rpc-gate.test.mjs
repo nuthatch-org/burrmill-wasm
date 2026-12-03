@@ -235,6 +235,39 @@ for (const [what, first, second] of [
   });
 }
 
+// burrmill-wasm#30: a recent window moves only where the backfill starts.
+test("a recent window starts that many blocks back from the finalized block, and asks for nothing older", async (t) => {
+  const [a, b] = await pair(t);
+  const windows = [];
+  const got = await timed(t, within(20_000, index(a, b, { recent: 3000, windowed: (f) => windows.push(f) })));
+  assert.deepEqual(windows, [TO - 2999]);
+  assert.equal(Math.min(...a.logRequests, ...b.logRequests), TO - 2999);
+  assert.equal(got.sealedTo, TO);
+  const want = Math.floor(TO / 97) - Math.floor((TO - 3000) / 97);
+  assert.equal(got.logs, want);
+  assert.equal(Object.values(got.tables).reduce((n, v) => n + v.rows, 0), want);
+});
+
+test("a contract younger than the recent window is backfilled from its deploy block", async (t) => {
+  const want = await unthrottled();
+  const [a, b] = await pair(t);
+  const windows = [];
+  const got = await timed(t, within(40_000, index(a, b, { recent: 1_000_000, windowed: (f) => windows.push(f) })));
+  assert.deepEqual(windows, [FROM]);
+  same(t, got, want);
+});
+
+test("a busy RPC at the recent window's finality check is waited out", async (t) => {
+  const was = { ...tailJs.limits };
+  Object.assign(tailJs.limits, { patience: 1500 });
+  t.after(() => Object.assign(tailJs.limits, was));
+  const [a, b] = await pair(t, { throttle: { after: 1, ms: 4000 } });
+  const waits = [];
+  const got = await timed(t, within(30_000, index(a, b, { recent: 3000, waiting: (e) => waits.push(e) })));
+  assert.ok(waits.some((w) => w.from === null));
+  assert.equal(got.sealedTo, TO);
+});
+
 test("one eth_getLogs never answered: the backfill finishes", async (t) => {
   const want = await unthrottled();
   const [a, b] = await pair(t, { hangOnce: "eth_getLogs" });

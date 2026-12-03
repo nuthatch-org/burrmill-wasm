@@ -14,11 +14,40 @@ const WINDOW_LOGS = 20000;
 const STALL = 600_000;
 
 // `files` is the nest as path to text; `from` its first block, `ceiling` the last it may seal.
-// `progress(event)` hears each window.
-export async function backfill({ w, files, from, rpc, second, span = 1800, ceiling = Infinity, store, progress = () => {}, waiting, log = () => {} }) {
+// `progress(event)` hears each window. `recent` starts at most that many blocks back from the finalized
+// block instead, and `windowed(from)` hears where.
+export async function backfill({ w, files, from, rpc, second, span = 1800, ceiling = Infinity, store, recent, windowed = () => {}, progress = () => {}, waiting, log = () => {} }) {
+  if (recent) {
+    const head = await patience({ from: () => null, waiting })(() => agreedFinalized({ a: rpc, b: second, floor: 0 }));
+    if (head.reason) throw new Error(head.reason);
+    from = Math.max(from, Math.min(head.ceiling, ceiling) - recent + 1);
+    windowed(from);
+  }
   const state = begin({ w, files, from, span, store });
   await advance(state, { rpc, second, ceiling, progress, waiting, log });
   return state;
+}
+
+// Asks again after a busy RPC outlasts one request's patience. Nothing moves until a window is
+// agreed, so asking again resumes after the last one that was.
+function patience({ since, from, stall = STALL, waiting = () => {} }) {
+  const t0 = Date.now();
+  return async (what) => {
+    for (let n = 0; ; n++) {
+      try { return await what(); } catch (e) {
+        const pause = Math.min(30_000, 2000 * 2 ** n);
+        const moved = since?.() ?? t0;
+        if (!e.transient) throw e;
+        if (Date.now() - moved + pause > stall) {
+          // Following asks again by itself, so only a backfill says it stopped.
+          if (!stall) throw e;
+          throw new Error(`stopped after ${Math.round((Date.now() - moved) / 1000)} s with nothing new sealed: ${e.message}`, { cause: e });
+        }
+        waiting({ from: from(), reason: e.message });
+        await new Promise((res) => setTimeout(res, pause));
+      }
+    }
+  };
 }
 
 // A nest with nothing sealed yet, resuming at `from`.
@@ -48,24 +77,8 @@ export function begin({ w, files, from, span = 1800, store }) {
 export async function advance(state, { rpc, second, ceiling = Infinity, stall = STALL, progress = () => {}, waiting = () => {}, log = () => {} }) {
   const t0 = Date.now();
   const spent = state.ms;
-  // Asks again after a busy RPC outlasts one request's patience. Nothing in `state` moves until a
-  // window is agreed, so asking again resumes after the last one that was.
   let moved = t0;
-  const patiently = async (what) => {
-    for (let n = 0; ; n++) {
-      try { return await what(); } catch (e) {
-        const pause = Math.min(30_000, 2000 * 2 ** n);
-        if (!e.transient) throw e;
-        if (Date.now() - moved + pause > stall) {
-          // Following asks again by itself, so only a backfill says it stopped.
-          if (!stall) throw e;
-          throw new Error(`stopped after ${Math.round((Date.now() - moved) / 1000)} s with nothing new sealed: ${e.message}`, { cause: e });
-        }
-        waiting({ from: state.sealedTo + 1, reason: e.message });
-        await new Promise((res) => setTimeout(res, pause));
-      }
-    }
-  };
+  const patiently = patience({ since: () => moved, from: () => state.sealedTo + 1, stall, waiting });
   // Both RPCs' finalized block, which must carry one hash; agreement on logs is checked per window.
   const head = await patiently(() => agreedFinalized({ a: rpc, b: second, floor: state.sealedTo }));
   if (head.reason) {

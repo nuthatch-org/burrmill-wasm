@@ -33,6 +33,47 @@ function showRpcs(hosts) {
   }));
 }
 
+// A contract older than the default RPCs serve is offered a recent window first. The window is only the
+// backfill's `from`: `start_block`, and so the NID, stay the deploy block's. Made here, not in the
+// markup, so build.astro in nuthatch-frontend needs no matching id.
+const el = (tag, props, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+function choice(value) {
+  const radio = el("input", { type: "radio", name: "range", value, checked: value === "recent" });
+  radio.style.accentColor = "var(--accent)";
+  const text = el("span");
+  const label = el("label", {}, radio, " ", text);
+  return { radio, text, label };
+}
+const recent = choice("recent");
+const full = choice("deployment");
+const rangeBox = el("div", {},
+  el("div", { className: "row" }, recent.label, full.label),
+  el("p", { className: "faint", textContent: "A recent window is partial: totals and balances cover it only. The downloaded nest backfills from deployment unless you run it with --backfill <blocks>." }),
+);
+rangeBox.hidden = true;
+// What the running index covers, said above its progress and above every result.
+const partial = [el("div", { className: "mono", hidden: true }), el("div", { className: "mono", hidden: true })];
+for (const p of partial) p.style.cssText = "font-weight:600;margin:0 0 6px";
+function sayPartial(from) {
+  for (const p of partial) {
+    p.hidden = from == null;
+    p.textContent = from == null ? "" : `partial: from block ${from}; totals and balances cover this window only`;
+  }
+}
+function mount() {
+  if (rangeBox.isConnected) return;
+  $("second").parentElement.before(rangeBox);
+  $("progress").before(partial[0]);
+  $("result").parentElement.before(partial[1]);
+}
+const deployed = () => Math.min(...state.contracts.map((c) => c.start_block));
+// An unknown head counts as old: the window is the safe default, and the other choice is beside it.
+const old = () => state.contracts.every((c) => c.start_block != null) && !(state.head - deployed() <= chain().serves);
+
 const slug = (s) => s.replace(/_/g, "-").replace(/[^a-z0-9-]/g, "") || "nest";
 
 function input() {
@@ -117,6 +158,12 @@ function refresh() {
       return row;
     }),
   );
+  mount();
+  rangeBox.hidden = !old();
+  if (!rangeBox.hidden) {
+    recent.text.textContent = `recent window (last ${chain().recent} blocks)`;
+    full.text.textContent = `from deployment (block ${deployed()})`;
+  }
   $("out").hidden = false;
 }
 
@@ -142,6 +189,7 @@ async function add() {
       taken: state.contracts.map((c) => c.alias),
       w,
     });
+    state.head = await blockNumber(rpc, fetch, second).catch(() => undefined);
     const { implementation, name, ...contract } = c;
     state.contracts.push({ ...contract, implementation });
     if (state.contracts.length === 1 && !$("name").value) $("name").value = slug(c.alias);
@@ -255,9 +303,15 @@ function indexIt() {
   rpcLine.replaceChildren();
   worker?.terminate();
   worker = new Worker(new URL("./build-worker.js", import.meta.url), { type: "module" });
-  const from = Math.min(...state.contracts.map((c) => c.start_block));
+  let from = deployed();
+  const window = old() && recent.radio.checked ? chain().recent : undefined;
+  mount();
+  sayPartial(null);
+  $("sealed").textContent = "";
+  $("result").replaceChildren();
+  $("qstatus").textContent = "";
   $("index").disabled = true;
-  $("progress").textContent = `Backfilling from block ${from}…`;
+  $("progress").textContent = window ? `Finding the last ${window} blocks…` : `Backfilling from block ${from}…`;
   // A worker that fails to load says so only here, and would otherwise leave "Backfilling" up for good.
   const stopped = (why) => {
     worker?.terminate();
@@ -271,10 +325,15 @@ function indexIt() {
   };
   worker.onmessageerror = () => stopped("a reply from the indexer could not be read. Reload the page.");
   worker.onmessage = ({ data: m }) => {
-    if (m.type === "progress") {
+    if (m.type === "window") {
+      from = m.from;
+      // A contract younger than the window is covered whole.
+      if (from > deployed()) sayPartial(from);
+      $("progress").textContent = `Backfilling from block ${from}…`;
+    } else if (m.type === "progress") {
       $("progress").textContent = `Sealed through ${m.through} of ${m.finalized}: ${m.logs} logs, ${m.segments} segments, ${(m.ms / 1000).toFixed(1)} s`;
     } else if (m.type === "waiting") {
-      $("progress").textContent = `Waiting on a busy RPC (${m.reason}). It will resume from block ${m.from} on its own.`;
+      $("progress").textContent = `Waiting on a busy RPC (${m.reason}). ${m.from == null ? "It will ask again" : `It will resume from block ${m.from}`} on its own.`;
     } else if (m.type === "indexed") {
       $("index").disabled = false;
       $("index").textContent = "Index again";
@@ -302,7 +361,7 @@ function indexIt() {
       }
     }
   };
-  worker.postMessage({ type: "index", files: state.files, from, span: chain().span, rpc: $("rpc").value.trim(), second: $("second").value.trim() });
+  worker.postMessage({ type: "index", files: state.files, from, recent: window, span: chain().span, rpc: $("rpc").value.trim(), second: $("second").value.trim() });
 }
 
 $("index").onclick = indexIt;
@@ -323,6 +382,9 @@ $("chain").onchange = () => {
   worker = null;
   state.contracts = [];
   state.edited = {};
+  state.head = undefined;
+  recent.radio.checked = true;
+  sayPartial(null);
   $("out").hidden = true;
   $("rpc").value = chain().rpc;
   $("second").value = chain().second;

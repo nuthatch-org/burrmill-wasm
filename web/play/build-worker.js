@@ -48,6 +48,8 @@ onmessage = async ({ data }) => {
       const store = new Map();
       const done = await backfill({
         w, files: data.files, from: data.from, span: data.span, rpc: data.rpc, second: data.second, store,
+        recent: data.recent,
+        windowed: (from) => postMessage({ type: "window", from }),
         progress: (p) => postMessage({ type: "progress", ...p }),
         waiting: (e) => postMessage({ type: "waiting", ...e }),
       });
