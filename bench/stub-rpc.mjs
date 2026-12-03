@@ -1,6 +1,7 @@
 // A stub RPC (and Sourcify) with the faults of burrmill-wasm#29, over a small invented chain whose
 // logs fit src/fixtures/uint64-nest.json. Used by rpc-gate.test.mjs, or by hand behind the builder:
 //   node bench/stub-rpc.mjs 8801                     a well-behaved RPC
+//   WETH=1 node bench/stub-rpc.mjs 8803              a busy old contract: 150 WETH Transfers a block
 //   THROTTLE_MS=30000 node bench/stub-rpc.mjs 8802   429 for 30 s from the fourth backfill request
 import http from "node:http";
 import { readFileSync } from "node:fs";
@@ -19,6 +20,18 @@ const hash = (s) => `0x${createHash("sha256").update(s).digest("hex")}`;
 const time = (n) => 1_700_000_000 + 12 * n;
 const ZERO = `0x${"0".repeat(64)}`;
 
+// What a hand-run `WETH=1` serves instead: Transfers of mainnet WETH, `perBlock` of them in every block
+// below a mainnet-sized head, so a contract deployed years back has the density that makes it too old.
+export const WETH = { address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", topic0: "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef" };
+function transfer(n, i) {
+  const word = (v) => `0x${v.toString(16).padStart(64, "0")}`;
+  return {
+    address: WETH.address, topics: [WETH.topic0, word(n + i), word(n + i + 1)], data: word(i + 1),
+    blockNumber: hex(n), blockHash: hash(`b${n}`), transactionHash: hash(`t${n}.${i}`),
+    transactionIndex: hex(i), logIndex: hex(i), removed: false, blockTimestamp: hex(time(n)),
+  };
+}
+
 // One log of the nest's first event every EVERY blocks, each argument a small word.
 function logAt(n, topic0) {
   const event = contract.abi.find((e) => e.type === "event");
@@ -33,7 +46,8 @@ function logAt(n, topic0) {
   };
 }
 
-export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, failOnce = null, dead = false, fail = null, throttle = null, maxRange = Infinity, silence = null, deafOver = Infinity } = {}) {
+export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, failOnce = null, dead = false, fail = null, throttle = null, maxRange = Infinity, silence = null, deafOver = Infinity, weth = null } = {}) {
+  const finalized = weth?.finalized ?? TO;
   // `asked` is every getLogs, answered or not; `silence` answers nothing for `ms` from the first one,
   // and `deafOver` never answers a getLogs wider than that.
   const stats = { hung: 0, failed: 0, refused: 0, tooWide: 0, logRequests: [], asked: [] };
@@ -83,11 +97,11 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
         }
       }
       if (method === "eth_chainId") return ok(hex(chain));
-      if (method === "eth_blockNumber") return ok(hex(TO + 64));
+      if (method === "eth_blockNumber") return ok(hex(finalized + 64));
       if (method === "eth_getStorageAt") return ok(impl ? `0x${impl.slice(2).padStart(64, "0")}` : ZERO);
       if (method === "eth_call") return err(3, "execution reverted");
       if (method === "eth_getBlockByNumber") {
-        const n = params[0] === "finalized" ? TO : Number(params[0]);
+        const n = params[0] === "finalized" ? finalized : Number(params[0]);
         return ok({ number: hex(n), hash: hash(`b${n}`), timestamp: hex(time(n)) });
       }
       if (method === "eth_getLogs") {
@@ -99,6 +113,12 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
         }
         stats.logRequests.push(from);
         const logs = [];
+        if (weth) {
+          const count = (Math.min(to, finalized + 64) - from + 1) * weth.perBlock;
+          if (count > 20_000) return err(-32005, "query returned more than 20000 results");
+          for (let n = from; n <= Math.min(to, finalized + 64); n++) for (let i = 0; i < weth.perBlock; i++) logs.push(transfer(n, i));
+          return setTimeout(() => ok(logs), weth.latency ?? 0);
+        }
         for (let n = Math.ceil(from / EVERY) * EVERY; n <= Math.min(to, TO + 64); n += EVERY) logs.push(logAt(n, [topics[0]].flat()[0]));
         return ok(logs);
       }
@@ -114,6 +134,7 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const ms = Number(process.env.THROTTLE_MS ?? 0);
-  const s = await stub({ port: Number(process.argv[2] ?? 8801), throttle: ms ? { after: 4, ms } : null });
+  const weth = process.env.WETH ? { finalized: 25_000_000, perBlock: 150, latency: 300 } : null;
+  const s = await stub({ port: Number(process.argv[2] ?? 8801), throttle: ms ? { after: 4, ms } : null, weth });
   console.log(`${s.url}  contract ${ADDRESS}, blocks ${FROM}..${TO}${ms ? `, 429 for ${ms / 1000} s` : ""}`);
 }
