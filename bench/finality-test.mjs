@@ -33,10 +33,10 @@ function serve(rpcs) {
     } else if (method === "eth_getLogs") {
       const [f, t] = [Number(BigInt(params[0].fromBlock)), Number(BigInt(params[0].toBlock))];
       const error = rpc.refuse?.(f, t);
-      if (error) return { ok: true, json: async () => ({ jsonrpc: "2.0", id, error }) };
+      if (error) return new Response(JSON.stringify({ jsonrpc: "2.0", id, error }));
       result = rpc.logs.filter((l) => Number(BigInt(l.blockNumber)) >= f && Number(BigInt(l.blockNumber)) <= t);
     } else throw new Error(method);
-    return { ok: true, json: async () => ({ jsonrpc: "2.0", id, result }) };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }));
   };
 }
 const A = "https://a.test", B = "https://b.test";

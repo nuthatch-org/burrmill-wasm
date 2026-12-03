@@ -33,8 +33,11 @@ function logAt(n, topic0) {
   };
 }
 
-export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, dead = false, fail = null, throttle = null, maxRange = Infinity } = {}) {
-  const stats = { hung: 0, refused: 0, tooWide: 0, logRequests: [] };
+export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, failOnce = null, dead = false, fail = null, throttle = null, maxRange = Infinity, silence = null, deafOver = Infinity } = {}) {
+  // `asked` is every getLogs, answered or not; `silence` answers nothing for `ms` from the first one,
+  // and `deafOver` never answers a getLogs wider than that.
+  const stats = { hung: 0, failed: 0, refused: 0, tooWide: 0, logRequests: [], asked: [] };
+  let silentSince = null;
   let backfillCalls = 0;
   let throttledSince = null;
   const server = http.createServer((req, res) => {
@@ -57,7 +60,17 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
       const { id, method, params } = JSON.parse(text);
       const ok = (result) => send(200, { jsonrpc: "2.0", id, result });
       const err = (code, message) => send(200, { jsonrpc: "2.0", id, error: { code, message } });
+      if (method === "eth_getLogs") {
+        const from = Number(params[0].fromBlock);
+        const span = Number(params[0].toBlock) - from + 1;
+        if (silence) silentSince ??= Date.now();
+        const quiet = (silentSince !== null && Date.now() - silentSince < silence.ms) || span > deafOver;
+        stats.asked.push({ from, span, quiet });
+      }
+      if (silentSince !== null && Date.now() - silentSince < silence.ms) return void stats.hung++;
+      if (method === "eth_getLogs" && stats.asked.at(-1).span > deafOver) return void stats.hung++;
       if (hang(method)) return;
+      if (failOnce === method && !stats.failed) return stats.failed++, send(503, { message: "unavailable" });
       if (fail === method) return send(503, { message: "unavailable" });
       if (throttle) {
         if (method === "eth_getLogs" || method === "eth_getBlockByNumber") backfillCalls++;

@@ -11,15 +11,15 @@ const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 // When an RPC last left a request unanswered: for a minute the other one is asked first.
 const silent = new Map();
 
-// The RPCs a resolution may ask, the one that last answered first. The second is asked about a
-// contract only once it has said it is on chain `id`.
+// The RPCs a resolution may ask, the one that last answered first. Either is asked about a contract
+// only once it has said it is on chain `id`, which may have been the other one's answer.
 function pool(rpc, second, fetchFn, id) {
   const quiet = (u) => Number(Date.now() - (silent.get(u) ?? 0) < 60_000);
   const urls = [...new Set([rpc, second].filter(Boolean))].sort((a, b) => quiet(a) - quiet(b));
-  const verified = new Set([rpc]);
+  const verified = new Set();
   return async function call(method, params, answered = () => false) {
     let last;
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 6 && urls.length; attempt++) {
       const url = urls[0];
       const host = new URL(url).host;
       const ask = (m, p) => post(url, { jsonrpc: "2.0", id: 1, method: m, params: p }, fetchFn);

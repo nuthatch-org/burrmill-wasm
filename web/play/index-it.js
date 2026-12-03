@@ -55,7 +55,12 @@ export async function advance(state, { rpc, second, ceiling = Infinity, stall = 
     for (let n = 0; ; n++) {
       try { return await what(); } catch (e) {
         const pause = Math.min(30_000, 2000 * 2 ** n);
-        if (!e.transient || Date.now() - moved + pause > stall) throw e;
+        if (!e.transient) throw e;
+        if (Date.now() - moved + pause > stall) {
+          // Following asks again by itself, so only a backfill says it stopped.
+          if (!stall) throw e;
+          throw new Error(`stopped after ${Math.round((Date.now() - moved) / 1000)} s with nothing new sealed: ${e.message}`, { cause: e });
+        }
         waiting({ from: state.sealedTo + 1, reason: e.message });
         await new Promise((res) => setTimeout(res, pause));
       }
@@ -71,10 +76,13 @@ export async function advance(state, { rpc, second, ceiling = Infinity, stall = 
   const finalized = Math.min(head.ceiling, ceiling);
   state.finalized = finalized;
   const before = state.sealedTo;
+  // Narrowing on silence ends with the stall too, or a dead RPC is halved down to one block first.
+  const bound = (since) => ({ since, stall: stall || STALL });
   for (let next = state.sealedTo + 1; next <= finalized; ) {
-    const tail = await patiently(() => fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, log }));
+    const tail = await patiently(() => fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, ...bound(moved), log }));
     const end = tail.to;
-    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end }));
+    const fetched = Date.now();
+    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end, ...bound(fetched) }));
     if (agreed.reason) throw new Error(agreed.reason);
     state.logs += tail.logs;
     state.sealer.push(JSON.stringify(tail.rows));

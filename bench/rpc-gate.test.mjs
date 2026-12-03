@@ -12,7 +12,7 @@ import { stub, FROM, TO, ADDRESS } from "./stub-rpc.mjs";
 const w = createRequire(import.meta.url)("../pkg/node/burrmill_wasm.js");
 const play = pathToFileURL(`${resolve(process.env.PLAY ?? new URL("../web/play", import.meta.url).pathname)}/`);
 const { resolveContract, chainId } = await import(new URL("resolve.js", play));
-const { backfill, openable, storeFns, unsealed } = await import(new URL("index-it.js", play));
+const { backfill, begin, advance, openable, storeFns, unsealed } = await import(new URL("index-it.js", play));
 const tailJs = await import(new URL("tail.js", play));
 
 const { input } = JSON.parse(readFileSync(new URL("../src/fixtures/uint64-nest.json", import.meta.url)));
@@ -68,6 +68,22 @@ test("a proxy probe that fails on one RPC finds the implementation on the other"
 test("a reverting implementation() call still reads as not a proxy", async (t) => {
   const [a, b] = await pair(t);
   assert.equal((await add(a, b)).implementation, null);
+});
+
+test("a first RPC on another chain, once it has recovered, is not asked about the contract", async (t) => {
+  const impl = `0x${"33".repeat(20)}`;
+  // The chain id comes from the second, since the first fails its one eth_chainId. A failure, not
+  // a silence, which would have the second asked first anyway.
+  const [a, b] = await pair(t, { chain: 8453, failOnce: "eth_chainId" }, { impl });
+  const c = await timed(t, within(20_000, add(a, b)));
+  t.diagnostic(`implementation ${c.implementation}`);
+  assert.equal(a.failed, 1);
+  assert.equal(c.implementation, impl);
+});
+
+test("both RPCs on another chain than the id is an error that says so", async (t) => {
+  const [a, b] = await pair(t, { chain: 8453 }, { chain: 8453 });
+  await assert.rejects(within(20_000, resolveContract({ rpc: a.url, second: b.url, id: 1, address: ADDRESS, taken: [], w, fetchFn: via(a) })), /no RPC on chain 1/);
 });
 
 test("a second RPC on another chain is not asked about the contract", async (t) => {
@@ -156,6 +172,68 @@ test("a range limit named in the error is used before halving", async (t) => {
   assert.ok(b.tooWide <= 4, `${b.tooWide} refusals for 3 windows`);
   same(t, got, want);
 });
+
+// A request's time out, shortened so a silence outlasting several of them takes seconds.
+function quickly(t, more = {}) {
+  const was = { ...tailJs.limits };
+  Object.assign(tailJs.limits, { timeout: 200, ...more });
+  t.after(() => Object.assign(tailJs.limits, was));
+}
+
+for (const who of ["first", "second"]) {
+  test(`the ${who} RPC is silent for several time outs: the window widens again`, async (t) => {
+    const want = await unthrottled();
+    quickly(t);
+    const outage = { silence: { ms: 11_000 } };
+    const [a, b] = await pair(t, who === "first" ? outage : {}, who === "second" ? outage : {});
+    const got = await timed(t, within(60_000, index(a, b)));
+    const asked = (who === "first" ? a : b).asked;
+    const heard = asked.filter((r) => !r.quiet);
+    const firstWindow = heard.filter((r) => r.from < FROM + 20_000);
+    const narrowest = Math.min(...asked.map((r) => r.span));
+    const widest = Math.max(...firstWindow.map((r) => r.span));
+    t.diagnostic(`${asked.length - heard.length} getLogs unanswered, narrowed to ${narrowest} blocks; after recovery ${heard.length} getLogs, ${firstWindow.length} of them for the first window, widest ${widest} blocks`);
+    assert.ok(narrowest <= 125, "the silence did not outlast several time outs");
+    assert.equal(widest, 2000, "the window was not widened again");
+    assert.ok(heard.length <= 60, `${heard.length} getLogs after recovery, 30 on a quiet run`);
+    same(t, got, want);
+  });
+}
+
+test("an RPC that never answers a wide range is not asked for one over and over", async (t) => {
+  const want = await unthrottled();
+  quickly(t);
+  const [a, b] = await pair(t, { deafOver: 600 });
+  const got = await timed(t, within(90_000, index(a, b)));
+  t.diagnostic(`${a.hung} getLogs unanswered, ${a.logRequests.length} answered`);
+  assert.ok(a.hung <= 45, `${a.hung} unanswered`);
+  same(t, got, want);
+});
+
+// REAL=1 uses the page's own time outs and ten minute stall, and takes that long.
+const real = Boolean(process.env.REAL);
+const gone = { silence: { ms: 3_600_000 } };
+for (const [what, first, second] of [
+  ["the first RPC goes dead after the finality check", gone, {}],
+  ["the second RPC goes dead after the finality check", {}, gone],
+  ["the first RPC is dead from the start", { dead: true }, {}],
+]) {
+  test(`${what}: the backfill stops at the stall, and says why`, async (t) => {
+    if (!real) quickly(t, { patience: 1500 });
+    const [a, b] = await pair(t, first, second);
+    const state = begin({ w, files, from: FROM, store: new Map() });
+    const stall = real ? undefined : 4000;
+    let error;
+    const t0 = performance.now();
+    await within(real ? 1_200_000 : 40_000, advance(state, { rpc: a.url, second: b.url, stall }).catch((e) => { error = e; }));
+    const s = (performance.now() - t0) / 1000;
+    const asked = [...a.asked, ...b.asked].filter((r) => r.quiet);
+    t.diagnostic(`stopped after ${s.toFixed(1)} s with a ${(stall ?? 600_000) / 1000} s stall, ${a.hung + b.hung} requests unanswered${asked.length ? `, narrowest ${Math.min(...asked.map((r) => r.span))} blocks` : ""}`);
+    t.diagnostic(error?.message);
+    assert.match(error?.message ?? "", /nothing new sealed: 127\.0\.0\.1:\d+: (timed out twice|no answer)/);
+    assert.ok(s < (real ? 665 : 7), `${s.toFixed(1)} s`);
+  });
+}
 
 test("one eth_getLogs never answered: the backfill finishes", async (t) => {
   const want = await unthrottled();

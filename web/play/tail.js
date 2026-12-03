@@ -79,7 +79,7 @@ async function call(rpc, body) {
     // A wide range that twice gets no answer is better narrowed than asked a third time.
     if (r.timedOut && body.method === "eth_getLogs" && ++timeouts === 2) {
       const { fromBlock, toBlock } = body.params[0];
-      if (Number(toBlock) > Number(fromBlock)) throw new Error(`${host}: timed out twice`);
+      if (Number(toBlock) > Number(fromBlock)) throw Object.assign(new Error(`${host}: timed out twice`), { silent: true });
     }
     const pause = r.retryAfter ?? Math.min(throttled ? 16_000 : 8000, 500 * 2 ** (attempt - 1));
     // A 403 is as often a refusal as a busy moment, so it gets few tries.
@@ -123,6 +123,29 @@ export function narrowed(e, span) {
   return named && named < span ? named : Math.floor(span / 2);
 }
 
+/// How many blocks to ask next, from `start`. A refusal lowers that for good. Silence may be only the
+/// RPC's bad minute, so what it took is won back by doubling, more slowly each time the wider ask goes
+/// unanswered too. With nothing heard since `since` + `stall` ms, the silence is thrown instead.
+export function spans(start, { since = Date.now(), stall = Infinity } = {}) {
+  let size = start, cap = start, run = 0, need = 1, widened = false, heard = since;
+  return {
+    get size() { return size; },
+    answered() {
+      heard = Date.now();
+      widened = false;
+      if (size < cap && ++run >= need) { size = Math.min(cap, size * 2); run = 0; widened = true; }
+    },
+    refused(e, span) {
+      if (e.silent && Date.now() - heard > stall) throw Object.assign(e, { transient: true });
+      size = narrowed(e, span);
+      run = 0;
+      if (!e.silent) cap = size;
+      else if (widened) need *= 2;
+      widened = false;
+    },
+  };
+}
+
 /// Each block's timestamp from its header, a handful at a time.
 export async function headerTimes(rpc, blocks) {
   const out = {};
@@ -143,21 +166,22 @@ export async function headerTimes(rpc, blocks) {
 }
 
 /// Stops short of `to` after the request that brings `maxLogs` logs, and answers the block it reached.
-export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, log = () => {} }) {
+export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, since, stall, log = () => {} }) {
   if (to < from) return { rows: {}, logs: 0, undecoded: 0, removed: 0, checked: 0, from, to };
   const filter = JSON.parse(decoder.filter());
   const logs = [];
   let next = from;
-  let size = chunk;
+  const ask = spans(chunk, { since, stall });
   while (next <= to) {
-    const end = Math.min(to, next + size - 1);
+    const end = Math.min(to, next + ask.size - 1);
     try {
       const got = await one(rpc, "eth_getLogs", [{ ...filter, fromBlock: hex(next), toBlock: hex(end) }]);
       logs.push(...got);
       next = end + 1;
+      ask.answered();
       if (logs.length >= maxLogs) to = end;
     } catch (e) {
-      if (refusedRange(e, end - next + 1)) { size = narrowed(e, end - next + 1); log(`range refused, asking ${size} blocks at a time`); continue; }
+      if (refusedRange(e, end - next + 1)) { ask.refused(e, end - next + 1); log(`range refused, asking ${ask.size} blocks at a time`); continue; }
       throw e;
     }
   }
