@@ -54,6 +54,13 @@ depends = ["build"]
 run = ["node --test bench/rpc-gate.test.mjs"]
 no_cache = true
 
+# Headless Brave, or CHROME=<binary>; not in `ci`, which needs no browser.
+[tasks.layout-gate]
+desc = "The builder page at 390px and desktop: no sideways scroll, nothing wrapped mid-word"
+depends = ["build"]
+run = ["node bench/layout-gate.mjs"]
+no_cache = true
+
 # Network (Helios, a beacon checkpoint) and sibling nuthatch builds.
 [tasks.play]
 desc = "Assemble the playground into dist/play (does not deploy)"
