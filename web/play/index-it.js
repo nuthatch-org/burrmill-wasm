@@ -10,7 +10,7 @@ const WINDOW = 20000;
 // A window is cut short at this many logs: its logs, rows and their JSON are all held at once, and a
 // busy contract's 20,000 blocks were more than a JavaScript string can hold (nuthatch #2234).
 const WINDOW_LOGS = 20000;
-// How long a backfill waits on a busy RPC without sealing another window before it stops.
+// How long a backfill waits on a busy RPC with no request answered before it stops.
 const STALL = 600_000;
 
 // `files` is the nest as path to text; `from` its first block, `ceiling` the last it may seal.
@@ -28,8 +28,7 @@ export async function backfill({ w, files, from, rpc, second, span = 1800, ceili
   return state;
 }
 
-// Asks again after a busy RPC outlasts one request's patience. Nothing moves until a window is
-// agreed, so asking again resumes after the last one that was.
+// Asks again after a busy RPC outlasts one request's patience.
 function patience({ since, from, stall = STALL, waiting = () => {} }) {
   const t0 = Date.now();
   return async (what) => {
@@ -41,7 +40,7 @@ function patience({ since, from, stall = STALL, waiting = () => {} }) {
         if (Date.now() - moved + pause > stall) {
           // Following asks again by itself, so only a backfill says it stopped.
           if (!stall) throw e;
-          throw new Error(`stopped after ${Math.round((Date.now() - moved) / 1000)} s with nothing new sealed: ${e.message}`, { cause: e });
+          throw new Error(`stopped after ${Math.round((Date.now() - moved) / 1000)} s with no progress: ${e.message}`, { cause: e });
         }
         waiting({ from: from(), reason: e.message });
         await new Promise((res) => setTimeout(res, pause));
@@ -89,13 +88,19 @@ export async function advance(state, { rpc, second, ceiling = Infinity, stall = 
   const finalized = Math.min(head.ceiling, ceiling);
   state.finalized = finalized;
   const before = state.sealedTo;
+  // A window's requests are each asked again where they stand, so an answer is never ground covered
+  // twice and counts as progress: a slow window is not a stalled one.
+  const retry = async (ask) => {
+    const answer = await patiently(ask);
+    moved = Date.now();
+    return answer;
+  };
   // Narrowing on silence ends with the stall too, or a dead RPC is halved down to one block first.
-  const bound = (since) => ({ since, stall: stall || STALL });
+  const bound = () => ({ since: moved, stall: stall || STALL });
   for (let next = state.sealedTo + 1; next <= finalized; ) {
-    const tail = await patiently(() => fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, ...bound(moved), log }));
+    const tail = await patiently(() => fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, ...bound(), retry, log }));
     const end = tail.to;
-    const fetched = Date.now();
-    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end, ...bound(fetched) }));
+    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end, ...bound(), retry }));
     if (agreed.reason) throw new Error(agreed.reason);
     state.logs += tail.logs;
     state.sealer.push(JSON.stringify(tail.rows));
@@ -157,10 +162,11 @@ export function storeFns(store) {
   };
 }
 
-// What a `Nest` serves past its segments: the agreed rows not yet sealed, then the head's.
+// What a `Nest` serves past its segments: the agreed rows not yet sealed, then the head's. A seal
+// may have passed some of the head's since they were fetched.
 export function unsealed(state, head = {}) {
   const out = {};
   for (const [t, rows] of Object.entries(state.pending)) if (rows.length) out[t] = [...rows];
-  for (const [t, rows] of Object.entries(head)) (out[t] ??= []).push(...rows);
+  for (const [t, rows] of Object.entries(head)) (out[t] ??= []).push(...rows.filter((r) => JSON.parse(r).block_number > state.sealedTo));
   return JSON.stringify(out);
 }

@@ -3,9 +3,11 @@
 //   node --test bench/rpc-gate.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { Worker } from "node:worker_threads";
 import { pathToFileURL } from "node:url";
 import { stub, FROM, TO, ADDRESS } from "./stub-rpc.mjs";
 
@@ -14,6 +16,7 @@ const play = pathToFileURL(`${resolve(process.env.PLAY ?? new URL("../web/play",
 const { resolveContract, chainId } = await import(new URL("resolve.js", play));
 const { backfill, begin, advance, openable, storeFns, unsealed } = await import(new URL("index-it.js", play));
 const tailJs = await import(new URL("tail.js", play));
+const { agreedLogs } = await import(new URL("finality.js", play));
 
 const { input } = JSON.parse(readFileSync(new URL("../src/fixtures/uint64-nest.json", import.meta.url)));
 const files = JSON.parse(w.scaffoldNest(JSON.stringify(input)));
@@ -230,7 +233,7 @@ for (const [what, first, second] of [
     const asked = [...a.asked, ...b.asked].filter((r) => r.quiet);
     t.diagnostic(`stopped after ${s.toFixed(1)} s with a ${(stall ?? 600_000) / 1000} s stall, ${a.hung + b.hung} requests unanswered${asked.length ? `, narrowest ${Math.min(...asked.map((r) => r.span))} blocks` : ""}`);
     t.diagnostic(error?.message);
-    assert.match(error?.message ?? "", /nothing new sealed: 127\.0\.0\.1:\d+: (timed out twice|no answer)/);
+    assert.match(error?.message ?? "", /with no progress: 127\.0\.0\.1:\d+: (timed out twice|no answer)/);
     assert.ok(s < (real ? 665 : 7), `${s.toFixed(1)} s`);
   });
 }
@@ -273,4 +276,134 @@ test("one eth_getLogs never answered: the backfill finishes", async (t) => {
   const [a, b] = await pair(t, { hangOnce: "eth_getLogs" });
   const got = await timed(t, within(40_000, index(a, b)));
   same(t, got, want);
+});
+
+// burrmill-wasm#35.
+test("a Retry-After longer than one request's patience is still waited out", async (t) => {
+  const want = await unthrottled();
+  quickly(t, { timeout: 10_000, patience: 1500 });
+  const [a, b] = await pair(t, { throttle: { after: 4, ms: 6000, retryAfter: 6 } });
+  const got = await timed(t, within(30_000, index(a, b)));
+  t.diagnostic(`${a.refused} requests answered 429`);
+  assert.equal(a.refused, 1, "asked again inside the Retry-After");
+  same(t, got, want);
+});
+
+test("nothing is sent to an RPC inside its Retry-After, whoever asks", async (t) => {
+  quickly(t, { patience: 100 });
+  const [a] = await pair(t, { throttle: { after: 1, ms: 3000, retryAfter: 3 } });
+  const ask = () => tailJs.one(a.url, "eth_getBlockByNumber", ["finalized", false]);
+  await assert.rejects(ask(), /429/);
+  await assert.rejects(ask(), /429/);
+  assert.equal(a.refused, 1);
+  await new Promise((r) => setTimeout(r, 3100));
+  assert.ok((await ask()).number);
+});
+
+// The viewer's two calls, which pass no stall of their own.
+for (const [what, run] of [
+  ["a tail fetch", (a, decoder) => tailJs.fetchTail({ rpc: a.url, decoder, from: FROM, to: FROM + 19_999 })],
+  ["the second RPC's agreement", (a, decoder) => agreedLogs({ b: a.url, logs: [], filter: JSON.parse(decoder.filter()), floor: FROM - 1, ceiling: FROM + 19_999 })],
+]) {
+  test(`${what} against a silent RPC errors without halving down to one block`, async (t) => {
+    if (!real) quickly(t, { patience: 1500, stall: 1000 });
+    const [a] = await pair(t, gone);
+    const { decoder } = begin({ w, files, from: FROM, store: new Map() });
+    const t0 = performance.now();
+    await assert.rejects(within(real ? 600_000 : 40_000, run(a, decoder)), /timed out twice/);
+    const s = (performance.now() - t0) / 1000;
+    const narrowest = Math.min(...a.asked.map((r) => r.span));
+    t.diagnostic(`errored after ${s.toFixed(1)} s, ${a.asked.length} getLogs, narrowest ${narrowest} blocks`);
+    assert.ok(narrowest >= 500, `narrowed to ${narrowest} blocks`);
+    assert.ok(s < (real ? 60 : 5), `${s.toFixed(1)} s`);
+  });
+}
+
+for (const who of ["first", "second"]) {
+  test(`one busy reply from the ${who} RPC after more than a stall of slow fetching does not stop the backfill`, async (t) => {
+    const want = await unthrottled();
+    quickly(t, { timeout: 10_000, patience: 100 });
+    const slow = { latency: 600, busyAt: 9 };
+    const [a, b] = await pair(t, who === "first" ? slow : {}, who === "second" ? slow : {});
+    const store = new Map();
+    const state = begin({ w, files, from: FROM, store });
+    const waits = [];
+    await timed(t, within(60_000, advance(state, { rpc: a.url, second: b.url, stall: 4000, waiting: (e) => waits.push(e) })));
+    const s = who === "first" ? a : b;
+    assert.equal(s.failed, 1);
+    assert.equal(waits.length, 1);
+    assert.equal(state.sealedTo, TO);
+    assert.equal(state.logs, want.logs);
+    assert.equal(s.logRequests.filter((f) => f === FROM).length, 1, "blocks already fetched were fetched again");
+  });
+}
+
+test("an RPC busy from one block on still stops the backfill at the stall", async (t) => {
+  quickly(t, { timeout: 10_000, patience: 100 });
+  const [a, b] = await pair(t, { throttle: { fromBlock: FROM + 10_000, ms: 3_600_000 } });
+  const state = begin({ w, files, from: FROM, store: new Map() });
+  await assert.rejects(within(30_000, advance(state, { rpc: a.url, second: b.url, stall: 4000 })), /stopped after \d+ s with .*429/);
+});
+
+// The builder's worker itself, on the node build of the engine, with the page's own limits: it seals on
+// every fifth 12 s turn, so this takes about 80 s.
+async function worker(t) {
+  const dir = mkdtempSync(join(tmpdir(), "build-worker-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const f of readdirSync(new URL(play))) if (f.endsWith(".js")) copyFileSync(new URL(f, play), join(dir, f));
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+  mkdirSync(join(dir, "pkg"));
+  const node = new URL("../pkg/node/burrmill_wasm.js", import.meta.url).pathname;
+  writeFileSync(join(dir, "pkg/burrmill_wasm.js"), `import { createRequire } from "node:module";
+const w = createRequire(import.meta.url)(${JSON.stringify(node)});
+export default async () => {};
+export const { Nest, Decoder, Sealer, wasmMemory } = w;`);
+  // A thread of its own, since the worker follows for ever and only ending it stops that.
+  writeFileSync(join(dir, "main.js"), `import { parentPort } from "node:worker_threads";
+globalThis.postMessage = (m) => parentPort.postMessage(m);
+globalThis.onmessage = null;
+await import("./build-worker.js");
+parentPort.on("message", (data) => globalThis.onmessage({ data }));`);
+  const thread = new Worker(pathToFileURL(join(dir, "main.js")));
+  t.after(() => thread.terminate());
+  const seen = [];
+  thread.on("message", (m) => seen.push({ ...m, at: Date.now() }));
+  const send = (data) => thread.postMessage(data);
+  const until = async (ms, what, found) => {
+    for (const t0 = Date.now(); ; await new Promise((r) => setTimeout(r, 100))) {
+      const m = found();
+      if (m) return m;
+      assert.ok(Date.now() - t0 < ms, `no ${what} within ${ms / 1000} s`);
+    }
+  };
+  return { seen, send, until };
+}
+
+test("while following, a silent second RPC does not hold up the head", async (t) => {
+  const [a, b] = await pair(t);
+  const { seen, send, until } = await worker(t);
+  send({ type: "index", files, from: FROM, span: 1800, rpc: a.url, second: b.url });
+  await until(30_000, "backfill", () => seen.find((m) => m.type === "indexed"));
+  b.mute = "eth_getLogs";
+  a.finalized = b.finalized = TO + 3000;
+  const asked = b.asked.length;
+  await until(70_000, "seal", () => b.asked.length > asked);
+  const began = Date.now();
+  const head = await until(20_000, "head while the seal waits", () => seen.find((m) => m.type === "head" && !m.error && m.at >= began));
+  t.diagnostic(`head ${head.head} posted ${((head.at - began) / 1000).toFixed(1)} s after the seal began asking the silent RPC`);
+  b.mute = null;
+  await until(90_000, "seal after recovery", () => seen.find((m) => m.type === "sealed"));
+  send({ type: "views", id: 1, files });
+  const [{ table }] = JSON.parse(files["schema.json"]).tables;
+  send({ type: "query", id: 2, sql: `SELECT count(*) AS n, count(DISTINCT block_number) AS d FROM "${table}"` });
+  const rows = await until(10_000, "rows", () => seen.find((m) => m.id === 2));
+  const { n, d } = JSON.parse(rows.text.split("\n")[0]);
+  t.diagnostic(`${table}: ${n} rows, ${d} distinct blocks after the seal`);
+  assert.ok(Number(n) > 0 && Number(n) === Number(d));
+});
+
+test("rows the seal has since taken are not served twice from the head", () => {
+  const row = (n) => JSON.stringify({ block_number: n });
+  const state = { sealedTo: 10, pending: { x: [row(9)] } };
+  assert.deepEqual(JSON.parse(unsealed(state, { x: [row(9), row(10), row(11)] })).x, [row(9), row(11)]);
 });

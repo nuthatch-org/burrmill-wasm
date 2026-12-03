@@ -46,11 +46,12 @@ function logAt(n, topic0) {
   };
 }
 
-export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, failOnce = null, dead = false, fail = null, throttle = null, maxRange = Infinity, silence = null, deafOver = Infinity, weth = null } = {}) {
-  const finalized = weth?.finalized ?? TO;
+export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, failOnce = null, dead = false, fail = null, throttle = null, maxRange = Infinity, silence = null, deafOver = Infinity, weth = null, latency = 0, busyAt = 0 } = {}) {
   // `asked` is every getLogs, answered or not; `silence` answers nothing for `ms` from the first one,
   // and `deafOver` never answers a getLogs wider than that.
-  const stats = { hung: 0, failed: 0, refused: 0, tooWide: 0, logRequests: [], asked: [] };
+  // `finalized` may be moved while serving, and `mute` names a method that then goes unanswered.
+  // `latency` delays each getLogs, and the `busyAt`th of them is answered 503 once.
+  const stats = { hung: 0, failed: 0, refused: 0, tooWide: 0, logRequests: [], asked: [], finalized: weth?.finalized ?? TO, mute: null };
   let silentSince = null;
   let backfillCalls = 0;
   let throttledSince = null;
@@ -83,7 +84,9 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
       }
       if (silentSince !== null && Date.now() - silentSince < silence.ms) return void stats.hung++;
       if (method === "eth_getLogs" && stats.asked.at(-1).span > deafOver) return void stats.hung++;
+      if (stats.mute === method) return void stats.hung++;
       if (hang(method)) return;
+      if (method === "eth_getLogs" && busyAt && stats.asked.length === busyAt) return stats.failed++, send(503, { message: "unavailable" });
       if (failOnce === method && !stats.failed) return stats.failed++, send(503, { message: "unavailable" });
       if (fail === method) return send(503, { message: "unavailable" });
       if (throttle) {
@@ -97,11 +100,11 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
         }
       }
       if (method === "eth_chainId") return ok(hex(chain));
-      if (method === "eth_blockNumber") return ok(hex(finalized + 64));
+      if (method === "eth_blockNumber") return ok(hex(stats.finalized + 64));
       if (method === "eth_getStorageAt") return ok(impl ? `0x${impl.slice(2).padStart(64, "0")}` : ZERO);
       if (method === "eth_call") return err(3, "execution reverted");
       if (method === "eth_getBlockByNumber") {
-        const n = params[0] === "finalized" ? finalized : Number(params[0]);
+        const n = params[0] === "finalized" ? stats.finalized : Number(params[0]);
         return ok({ number: hex(n), hash: hash(`b${n}`), timestamp: hex(time(n)) });
       }
       if (method === "eth_getLogs") {
@@ -114,13 +117,13 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
         stats.logRequests.push(from);
         const logs = [];
         if (weth) {
-          const count = (Math.min(to, finalized + 64) - from + 1) * weth.perBlock;
+          const count = (Math.min(to, stats.finalized + 64) - from + 1) * weth.perBlock;
           if (count > 20_000) return err(-32005, "query returned more than 20000 results");
-          for (let n = from; n <= Math.min(to, finalized + 64); n++) for (let i = 0; i < weth.perBlock; i++) logs.push(transfer(n, i));
+          for (let n = from; n <= Math.min(to, stats.finalized + 64); n++) for (let i = 0; i < weth.perBlock; i++) logs.push(transfer(n, i));
           return setTimeout(() => ok(logs), weth.latency ?? 0);
         }
-        for (let n = Math.ceil(from / EVERY) * EVERY; n <= Math.min(to, TO + 64); n += EVERY) logs.push(logAt(n, [topics[0]].flat()[0]));
-        return ok(logs);
+        for (let n = Math.ceil(from / EVERY) * EVERY; n <= Math.min(to, stats.finalized + 64); n += EVERY) logs.push(logAt(n, [topics[0]].flat()[0]));
+        return latency ? setTimeout(() => ok(logs), latency) : ok(logs);
       }
       err(-32601, `no method ${method}`);
     });

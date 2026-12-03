@@ -18,8 +18,9 @@ function note(rpc, ms, problem) {
   if (problem) Object.assign(h, { problems: h.problems + 1, reason: problem, at: Date.now() });
 }
 
-/// Milliseconds: one request's time out, and how long one call goes on retrying a busy RPC.
-export const limits = { timeout: 10_000, patience: 60_000 };
+/// Milliseconds: one request's time out, how long one call goes on retrying a busy RPC, and how long a
+/// fetch with no `stall` of its own goes on narrowing against a silent one.
+export const limits = { timeout: 10_000, patience: 60_000, stall: 30_000 };
 // A throttled call often answers 200 with this in the body, and "rate limit" reads as a range limit.
 export const THROTTLED = /rate.?limit|too many requests|compute units/i;
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
@@ -57,12 +58,22 @@ export function busy(r) {
 
 /// Headers asked of a host at once: halved when it throttles, won back one batch at a time.
 const widths = new Map();
+/// Per host, the Retry-After it last asked for: until then nothing is sent there, whoever asks.
+const holds = new Map();
 
 let id = 0;
 async function call(rpc, body) {
   const host = new URL(rpc).host;
   const start = Date.now();
   for (let attempt = 1, timeouts = 0; ; attempt++) {
+    const hold = holds.get(host);
+    const held = hold ? hold.until - Date.now() : 0;
+    if (held > 0) {
+      if (Date.now() - start + held > limits.patience) {
+        throw Object.assign(new Error(`${host}: ${hold.why}, asked to wait ${Math.ceil(held / 1000)} s`), { transient: true });
+      }
+      await sleep(held);
+    }
     const t0 = performance.now();
     const r = await post(rpc, body);
     const why = busy(r);
@@ -76,6 +87,7 @@ async function call(rpc, body) {
     note(rpc, performance.now() - t0, why);
     const throttled = r.status === 429 || THROTTLED.test(why);
     if (throttled) widths.set(host, Math.max(1, Math.floor((widths.get(host) ?? 10) / 2)));
+    if (r.retryAfter) holds.set(host, { until: Date.now() + r.retryAfter, why });
     // A wide range that twice gets no answer is better narrowed than asked a third time.
     if (r.timedOut && body.method === "eth_getLogs" && ++timeouts === 2) {
       const { fromBlock, toBlock } = body.params[0];
@@ -126,7 +138,7 @@ export function narrowed(e, span) {
 /// How many blocks to ask next, from `start`. A refusal lowers that for good. Silence may be only the
 /// RPC's bad minute, so what it took is won back by doubling, more slowly each time the wider ask goes
 /// unanswered too. With nothing heard since `since` + `stall` ms, the silence is thrown instead.
-export function spans(start, { since = Date.now(), stall = Infinity } = {}) {
+export function spans(start, { since = Date.now(), stall = limits.stall } = {}) {
   let size = start, cap = start, run = 0, need = 1, widened = false, heard = since;
   return {
     get size() { return size; },
@@ -146,15 +158,19 @@ export function spans(start, { since = Date.now(), stall = Infinity } = {}) {
   };
 }
 
-/// Each block's timestamp from its header, a handful at a time.
-export async function headerTimes(rpc, blocks) {
+/// Each block's timestamp from its header, a handful at a time. `retry` runs each request, and may ask
+/// again; what has been answered is kept.
+export async function headerTimes(rpc, blocks, retry = (ask) => ask()) {
   const out = {};
   const host = new URL(rpc).host;
   for (let i = 0; i < blocks.length; ) {
-    const width = widths.get(host) ?? 10;
-    const part = blocks.slice(i, i + width);
+    // Sliced inside, so a batch asked again is as narrow as the throttling has made it.
+    const { width, part, heads } = await retry(async () => {
+      const width = widths.get(host) ?? 10;
+      const part = blocks.slice(i, i + width);
+      return { width, part, heads: await Promise.all(part.map((b) => one(rpc, "eth_getBlockByNumber", [hex(b), false]))) };
+    });
     i += part.length;
-    const heads = await Promise.all(part.map((b) => one(rpc, "eth_getBlockByNumber", [hex(b), false])));
     part.forEach((b, k) => {
       if (!heads[k]) throw new Error(`no header for block ${b}`);
       out[b] = Number(BigInt(heads[k].timestamp));
@@ -166,7 +182,7 @@ export async function headerTimes(rpc, blocks) {
 }
 
 /// Stops short of `to` after the request that brings `maxLogs` logs, and answers the block it reached.
-export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, since, stall, log = () => {} }) {
+export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, since, stall, retry = (ask) => ask(), log = () => {} }) {
   if (to < from) return { rows: {}, logs: 0, undecoded: 0, removed: 0, checked: 0, from, to };
   const filter = JSON.parse(decoder.filter());
   const logs = [];
@@ -175,7 +191,7 @@ export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs 
   while (next <= to) {
     const end = Math.min(to, next + ask.size - 1);
     try {
-      const got = await one(rpc, "eth_getLogs", [{ ...filter, fromBlock: hex(next), toBlock: hex(end) }]);
+      const got = await retry(() => one(rpc, "eth_getLogs", [{ ...filter, fromBlock: hex(next), toBlock: hex(end) }]));
       logs.push(...got);
       next = end + 1;
       ask.answered();
@@ -197,11 +213,11 @@ export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs 
     }
     const blocks = [...new Set(live.map((l) => Number(BigInt(l.blockNumber))))].sort((a, b) => a - b);
     const missing = blocks.filter((b) => times[b] === undefined);
-    Object.assign(times, await headerTimes(rpc, missing));
+    Object.assign(times, await headerTimes(rpc, missing, retry));
     const fetched = new Set(missing);
     const carried = blocks.filter((b) => !fetched.has(b));
     const sample = carried.filter((_, i) => i % Math.max(1, Math.floor(carried.length / SAMPLE)) === 0).slice(0, SAMPLE);
-    const truth = await headerTimes(rpc, sample);
+    const truth = await headerTimes(rpc, sample, retry);
     for (const b of sample) {
       if (truth[b] !== times[b]) throw new Error(`block ${b}: the log says ${times[b]}, the header ${truth[b]}`);
     }

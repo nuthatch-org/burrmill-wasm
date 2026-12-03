@@ -10,6 +10,7 @@ const FOLLOW_MS = 12000;
 // Finality moves an epoch at a time, about every 6.4 minutes; asking each minute is plenty.
 const SEAL_EVERY = 5;
 let cycle = 0;
+let sealing = null;
 let indexed = null;
 let nest = null;
 let views = [];
@@ -21,18 +22,25 @@ function open() {
   nest.setTail(unsealed(indexed, indexed.rows));
 }
 
+const failed = (e) => postMessage({ type: "head", error: String(e.message ?? e) });
+
+// Reopened at each window, since sealing one replaces tails the open nest still names.
+async function seal() {
+  if (await advance(indexed, { rpc: indexed.rpc, second: indexed.second, stall: 0, progress: open })) {
+    postMessage({ type: "sealed", finalized: indexed.sealedTo, segments: Object.values(indexed.manifest.tables).flat().length, tails: Object.keys(indexed.provisional).length });
+  }
+}
+
 async function follow() {
   try {
-    if (++cycle % SEAL_EVERY === 0 && (await advance(indexed, { rpc: indexed.rpc, second: indexed.second, stall: 0 }))) {
-      open();
-      postMessage({ type: "sealed", finalized: indexed.sealedTo, segments: Object.values(indexed.manifest.tables).flat().length, tails: Object.keys(indexed.provisional).length });
-    }
+    // Beside the head, never ahead of it: a silent RPC can keep a seal waiting for minutes.
+    if (++cycle % SEAL_EVERY === 0) sealing ??= seal().catch(failed).finally(() => (sealing = null));
     const { rows, to } = await headRows({ decoder: indexed.decoder, rpc: indexed.rpc, after: indexed.sealedTo });
     indexed.rows = rows;
     const kept = nest.setTail(unsealed(indexed, rows));
     postMessage({ type: "head", head: to, unsealed: kept });
   } catch (e) {
-    postMessage({ type: "head", error: String(e.message ?? e) });
+    failed(e);
   }
   setTimeout(follow, FOLLOW_MS);
 }

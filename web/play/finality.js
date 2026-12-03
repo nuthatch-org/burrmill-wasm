@@ -8,7 +8,7 @@ const hex = (n) => `0x${n.toString(16)}`;
 const num = (h) => Number(BigInt(h));
 const header = (rpc, tag) => one(rpc, "eth_getBlockByNumber", [typeof tag === "number" ? hex(tag) : tag, false]);
 
-async function getLogs(rpc, filter, from, to, bound) {
+async function getLogs(rpc, filter, from, to, { retry = (ask) => ask(), ...bound }) {
   const out = [];
   let next = from;
   // Asked as the first RPC asks it, a window at a time: one call for the whole range is what slow
@@ -17,7 +17,7 @@ async function getLogs(rpc, filter, from, to, bound) {
   while (next <= to) {
     const end = Math.min(to, next + ask.size - 1);
     try {
-      out.push(...(await one(rpc, "eth_getLogs", [{ ...filter, fromBlock: hex(next), toBlock: hex(end) }])));
+      out.push(...(await retry(() => one(rpc, "eth_getLogs", [{ ...filter, fromBlock: hex(next), toBlock: hex(end) }]))));
       next = end + 1;
       ask.answered();
     } catch (e) {
@@ -64,26 +64,26 @@ export async function agreedFinalized({ a, b, floor }) {
 
 /// `ceiling`, or the block before the first in `(floor, ceiling]` for which `b` does not return
 /// exactly `logs`, or gives another timestamp than `times` (block to unix seconds, as sealed).
-export async function agreedLogs({ b, logs, times = {}, filter, floor, ceiling, since, stall }) {
-  const got = await getLogs(b, filter, floor + 1, ceiling, { since, stall });
+export async function agreedLogs({ b, logs, times = {}, filter, floor, ceiling, since, stall, retry }) {
+  const got = await getLogs(b, filter, floor + 1, ceiling, { since, stall, retry });
   const ours = byBlock(logs, floor, ceiling);
   const theirs = byBlock(got, floor, ceiling);
   const blocks = [...new Set([...ours.keys(), ...theirs.keys()])].sort((x, y) => x - y);
   for (const block of blocks) {
     if ((ours.get(block) ?? []).join("\n") !== (theirs.get(block) ?? []).join("\n")) {
-      return timesAgree({ b, got, times, floor, ceiling: block - 1, reason: `the two RPCs return different logs for block ${block}` });
+      return timesAgree({ b, got, times, floor, retry, ceiling: block - 1, reason: `the two RPCs return different logs for block ${block}` });
     }
   }
-  return { ...(await timesAgree({ b, got, times, floor, ceiling, reason: null })), blocks: blocks.length };
+  return { ...(await timesAgree({ b, got, times, floor, ceiling, retry, reason: null })), blocks: blocks.length };
 }
 
 /// `ceiling` lowered below the first block in `(floor, ceiling]` whose timestamp in `times` is not
 /// `b`'s: from `b`'s own logs where they carry one, else from `b`'s header.
-async function timesAgree({ b, got, times, floor, ceiling, reason }) {
+async function timesAgree({ b, got, times, floor, ceiling, reason, retry }) {
   const want = Object.keys(times).map(Number).filter((n) => n > floor && n <= ceiling).sort((x, y) => x - y);
   const theirs = {};
   for (const l of got) if (l.blockTimestamp && l.removed !== true) theirs[num(l.blockNumber)] = num(l.blockTimestamp);
-  Object.assign(theirs, await headerTimes(b, want.filter((n) => theirs[n] === undefined)));
+  Object.assign(theirs, await headerTimes(b, want.filter((n) => theirs[n] === undefined), retry));
   const bad = want.find((n) => theirs[n] !== times[n]);
   if (bad === undefined) return { ceiling, reason };
   return { ceiling: bad - 1, reason: `the two RPCs give block ${bad} different timestamps` };
