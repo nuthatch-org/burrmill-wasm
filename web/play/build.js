@@ -11,8 +11,32 @@ const $ = (id) => document.getElementById(id);
 const state = { contracts: [], files: {}, edited: {}, view: "views/10-example.sql", id: null };
 const chain = () => CHAINS[$("chain").value];
 
+const el = (tag, props, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+// Hex values and CLI flags never wrap inside. One too long for the screen is only clipped: the DOM
+// keeps all of it, and a tap selects all of it.
+const WHOLE = /(0x[0-9a-fA-F]{8,}|\b[0-9a-f]{32,}\b|--[a-z][a-z-]*)/;
+const whole = (text) => String(text).split(WHOLE).map((s, i) => (i % 2 ? el("span", { className: s[0] === "-" ? "flag" : "hex", title: s }, s) : s));
+const say = (e, text) => e.replaceChildren(...whole(text));
+
+// Here and not in either page's styles or markup, so build.astro in nuthatch-frontend gets it too.
+document.head.append(el("style", {}, `
+  .hex { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; user-select: all; -webkit-user-select: all; }
+  .flag, #out code, .lede code { white-space: nowrap; }
+  #status, #qstatus, #run { min-width: 0; max-width: 100%; overflow-wrap: break-word; }
+  #identity { grid-template-columns: max-content minmax(0, 1fr); }
+  #identity > * { min-width: 0; }
+  #contracts .card { flex-wrap: wrap; }
+  #contracts .card > span { flex: 1 1 22rem; min-width: 0; }
+  @media (max-width: 430px) { #contracts .hex { letter-spacing: -0.04em; } }
+`));
+$("second").parentElement.previousElementSibling.textContent = "This tab backfills the nest from the earliest start block among its contracts, seals it with nuthatch's own sealer, then keeps the newest blocks on top. If that block is more than about a week back, you are offered a recent window of the latest finalized blocks (preselected) or the whole range from deployment; a window's results are marked partial. A block is sealed only when two RPCs both call it finalized, give it one hash and return the same logs for it. That is agreement, not proof: the light client the playground uses checks headers near the head, and over a backfill it would cost more than the backfill. A young contract takes seconds to a minute. Both default RPCs served logs 60,000 blocks back (about eight days) on Ethereum when this page was built; publicnode keeps about 20,000 and flashbots answers older ranges with nothing, so neither is a default. Backfilling an older contract from deployment needs two RPCs that both keep that history.";
+
 function status(text, err = false) {
-  $("status").textContent = text;
+  say($("status"), text);
   $("status").classList.toggle("err", err);
 }
 
@@ -26,8 +50,8 @@ function showRpcs(hosts) {
   rpcLine.replaceChildren(...hosts.map((h) => {
     const avg = h.calls ? h.ms / h.calls : 0;
     const d = document.createElement("div");
-    d.textContent = `${h.host}: ${h.calls} request${h.calls === 1 ? "" : "s"}, ${secs(avg)} on average`
-      + (h.problems ? `; ${h.problems} busy or refused, the last ${secs(now - h.at)} ago: ${h.reason}` : "");
+    say(d, `${h.host}: ${h.calls} request${h.calls === 1 ? "" : "s"}, ${secs(avg)} on average`
+      + (h.problems ? `; ${h.problems} busy or refused, the last ${secs(now - h.at)} ago: ${h.reason}` : ""));
     d.style.color = (h.problems && now - h.at < 60_000) || avg > 3000 ? "var(--err)" : "";
     return d;
   }));
@@ -36,11 +60,6 @@ function showRpcs(hosts) {
 // A contract older than the default RPCs serve is offered a recent window first. The window is only the
 // backfill's `from`: `start_block`, and so the NID, stay the deploy block's. Made here, not in the
 // markup, so build.astro in nuthatch-frontend needs no matching id.
-const el = (tag, props, ...kids) => {
-  const e = Object.assign(document.createElement(tag), props);
-  e.append(...kids);
-  return e;
-};
 function choice(value) {
   const radio = el("input", { type: "radio", name: "range", value, checked: value === "recent" });
   radio.style.accentColor = "var(--accent)";
@@ -52,7 +71,7 @@ const recent = choice("recent");
 const full = choice("deployment");
 const rangeBox = el("div", {},
   el("div", { className: "row" }, recent.label, full.label),
-  el("p", { className: "faint", textContent: "A recent window is partial: totals and balances cover it only. The downloaded nest backfills from deployment unless you run it with --backfill <blocks>." }),
+  el("p", { className: "faint" }, "A recent window is partial: totals and balances cover it only. The downloaded nest backfills from deployment unless you run it with ", el("code", {}, "--backfill <blocks>"), "."),
 );
 rangeBox.hidden = true;
 // What the running index covers, said above its progress and above every result.
@@ -101,14 +120,14 @@ function refresh() {
       a.className = "faint";
       a.textContent = k;
       const b = document.createElement("span");
-      b.textContent = v;
+      say(b, v);
       return [a, b];
     }),
   );
   state.id = id;
   const name = $("name").value.trim() || "nest";
   const own = [$("rpc").value.trim(), $("second").value.trim()].some((u) => u && !chain().rpc_urls.includes(u));
-  $("run").textContent = `unzip ${name}.zip && nuthatch dev --dir ${name}${own ? " --rpc <your RPC>" : ""}`;
+  say($("run"), `unzip ${name}.zip && nuthatch dev --dir ${name}${own ? " --rpc <your RPC>" : ""}`);
 
   const schema = JSON.parse(state.files["schema.json"]);
   $("tables").replaceChildren(
@@ -145,7 +164,7 @@ function refresh() {
       text.className = "mono";
       const from = c.implementation ? `, ABI from implementation ${c.implementation}` : "";
       const start = c.start_block != null ? `from block ${c.start_block}` : "from block 0 (no deploy block found: set one)";
-      text.textContent = `${c.alias}  ${c.address}  ${start}${from}`;
+      say(text, `${c.alias}  ${c.address}  ${start}${from}`);
       const drop = document.createElement("button");
       drop.className = "quiet";
       drop.textContent = "Remove";
@@ -307,17 +326,17 @@ function indexIt() {
   const window = old() && recent.radio.checked ? chain().recent : undefined;
   mount();
   sayPartial(null);
-  $("sealed").textContent = "";
+  say($("sealed"), "");
   $("result").replaceChildren();
-  $("qstatus").textContent = "";
+  say($("qstatus"), "");
   $("index").disabled = true;
-  $("progress").textContent = window ? `Finding the last ${window} blocks…` : `Backfilling from block ${from}…`;
+  say($("progress"), window ? `Finding the last ${window} blocks…` : `Backfilling from block ${from}…`);
   // A worker that fails to load says so only here, and would otherwise leave "Backfilling" up for good.
   const stopped = (why) => {
     worker?.terminate();
     worker = null;
     $("index").disabled = false;
-    $("progress").textContent = `Stopped: ${why}`;
+    say($("progress"), `Stopped: ${why}`);
   };
   worker.onerror = (e) => {
     e.preventDefault();
@@ -329,15 +348,15 @@ function indexIt() {
       from = m.from;
       // A contract younger than the window is covered whole.
       if (from > deployed()) sayPartial(from);
-      $("progress").textContent = `Backfilling from block ${from}…`;
+      say($("progress"), `Backfilling from block ${from}…`);
     } else if (m.type === "progress") {
-      $("progress").textContent = `Sealed through ${m.through} of ${m.finalized}: ${m.logs} logs, ${m.segments} segments, ${(m.ms / 1000).toFixed(1)} s`;
+      say($("progress"), `Sealed through ${m.through} of ${m.finalized}: ${m.logs} logs, ${m.segments} segments, ${(m.ms / 1000).toFixed(1)} s`);
     } else if (m.type === "waiting") {
-      $("progress").textContent = `Waiting on a busy RPC (${m.reason}). ${m.from == null ? "It will ask again" : `It will resume from block ${m.from}`} on its own.`;
+      say($("progress"), `Waiting on a busy RPC (${m.reason}). ${m.from == null ? "It will ask again" : `It will resume from block ${m.from}`} on its own.`);
     } else if (m.type === "indexed") {
       $("index").disabled = false;
       $("index").textContent = "Index again";
-      $("progress").textContent = `Indexed ${m.logs} logs from block ${from} to finalized block ${m.finalized}: ${m.segments} full segments (${(m.bytes / 1024).toFixed(0)} KiB)${m.tails ? ` and ${m.tails} tails, a table's newest rows sealed but still growing` : ""}, in ${(m.ms / 1000).toFixed(1)} s, ${m.mem_mib} MiB of wasm memory. Following the head.`;
+      say($("progress"), `Indexed ${m.logs} logs from block ${from} to finalized block ${m.finalized}: ${m.segments} full segments (${(m.bytes / 1024).toFixed(0)} KiB)${m.tails ? ` and ${m.tails} tails, a table's newest rows sealed but still growing` : ""}, in ${(m.ms / 1000).toFixed(1)} s, ${m.mem_mib} MiB of wasm memory. Following the head.`);
       $("query-box").hidden = false;
       if (!$("q").value) {
         const first = JSON.parse(state.files["schema.json"]).tables[0]?.table;
@@ -346,18 +365,18 @@ function indexIt() {
     } else if (m.type === "rpc") {
       showRpcs(m.hosts);
     } else if (m.type === "sealed") {
-      $("sealed").textContent = `Finality moved: sealed through block ${m.finalized} (${new Date().toLocaleTimeString()}), ${m.segments} full segments and ${m.tails} tails.`;
+      say($("sealed"), `Finality moved: sealed through block ${m.finalized} (${new Date().toLocaleTimeString()}), ${m.segments} full segments and ${m.tails} tails.`);
     } else if (m.type === "head") {
       const line = $("progress").textContent.replace(/ (Following the head|Head) .*$/, "");
-      $("progress").textContent = m.error ? `${line} Head: ${m.error}` : `${line} Head ${m.head}, ${m.unsealed} unsealed rows on top.`;
+      say($("progress"), m.error ? `${line} Head: ${m.error}` : `${line} Head ${m.head}, ${m.unsealed} unsealed rows on top.`);
     } else if (m.type === "rows") {
       const n = table(m.text);
-      $("qstatus").textContent = m.more ? `the first ${n} rows in ${m.ms} ms: the answer stopped at ${ANSWER_MB} MB; narrow it with WHERE or LIMIT` : `${n} rows in ${m.ms} ms`;
+      say($("qstatus"), m.more ? `the first ${n} rows in ${m.ms} ms: the answer stopped at ${ANSWER_MB} MB; narrow it with WHERE or LIMIT` : `${n} rows in ${m.ms} ms`);
     } else if (m.type === "error") {
-      if (m.id) $("qstatus").textContent = explainRefusal(m.error);
+      if (m.id) say($("qstatus"), explainRefusal(m.error));
       else {
         $("index").disabled = false;
-        $("progress").textContent = `Stopped: ${m.error}`;
+        say($("progress"), `Stopped: ${m.error}`);
       }
     }
   };
@@ -367,10 +386,10 @@ function indexIt() {
 $("index").onclick = indexIt;
 $("query").onclick = () => {
   if (!worker) {
-    $("qstatus").textContent = "Nothing to query yet: press Index it first.";
+    say($("qstatus"), "Nothing to query yet: press Index it first.");
     return;
   }
-  $("qstatus").textContent = "running…";
+  say($("qstatus"), "running…");
   worker.postMessage({ type: "query", id: ++qid, sql: $("q").value });
 };
 $("q").onkeydown = (e) => (e.metaKey || e.ctrlKey) && e.key === "Enter" && $("query").click();
@@ -410,6 +429,6 @@ function checkViews() {
     }
     const n = nest.views().length;
     $("view-check").classList.toggle("err", errors.length > 0);
-    $("view-check").textContent = errors.length ? errors.join("\n") : n ? `${n} view${n === 1 ? "" : "s"}, all planned against this nest's tables.` : "No views declared yet: the starter is all comments.";
+    say($("view-check"), errors.length ? errors.join("\n") : n ? `${n} view${n === 1 ? "" : "s"}, all planned against this nest's tables.` : "No views declared yet: the starter is all comments.");
   }, 400);
 }
