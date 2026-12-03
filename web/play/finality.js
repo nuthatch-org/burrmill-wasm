@@ -2,7 +2,7 @@
 // only when two independent RPCs both call it finalized, give it the same hash, and return the same
 // logs, block hashes and timestamps included, for every block up to it. Nothing here is authenticated;
 // it is agreement.
-import { headerTimes, one, refusedRange } from "./tail.js";
+import { headerTimes, narrowed, one, refusedRange } from "./tail.js";
 
 const hex = (n) => `0x${n.toString(16)}`;
 const num = (h) => Number(BigInt(h));
@@ -20,7 +20,7 @@ async function getLogs(rpc, filter, from, to) {
       out.push(...(await one(rpc, "eth_getLogs", [{ ...filter, fromBlock: hex(next), toBlock: hex(end) }])));
       next = end + 1;
     } catch (e) {
-      if (refusedRange(e, end - next + 1)) { size = Math.floor((end - next + 1) / 2); continue; }
+      if (refusedRange(e, end - next + 1)) { size = narrowed(e, end - next + 1); continue; }
       throw e;
     }
   }

@@ -23,7 +23,7 @@ function open() {
 
 async function follow() {
   try {
-    if (++cycle % SEAL_EVERY === 0 && (await advance(indexed, { rpc: indexed.rpc, second: indexed.second }))) {
+    if (++cycle % SEAL_EVERY === 0 && (await advance(indexed, { rpc: indexed.rpc, second: indexed.second, stall: 0 }))) {
       open();
       postMessage({ type: "sealed", finalized: indexed.sealedTo, segments: Object.values(indexed.manifest.tables).flat().length, tails: Object.keys(indexed.provisional).length });
     }
@@ -49,6 +49,7 @@ onmessage = async ({ data }) => {
       const done = await backfill({
         w, files: data.files, from: data.from, span: data.span, rpc: data.rpc, second: data.second, store,
         progress: (p) => postMessage({ type: "progress", ...p }),
+        waiting: (e) => postMessage({ type: "waiting", ...e }),
       });
       indexed = Object.assign(done, { files: data.files, rpc: data.rpc, second: data.second });
       views = sortedViews(data.files);
