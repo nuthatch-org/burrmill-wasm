@@ -438,8 +438,8 @@ test("the second RPC answers 429 without CORS headers for 35 s then recovers: th
   const [a, b] = await pair(t, {}, { throttle: { after: 4, ms: 35_000, bare: true } });
   const got = await timed(t, within(90_000, index(a, b)));
   t.diagnostic(`${b.refused} requests answered a bare 429; no-cors probes: ${probes.join(", ")}`);
-  assert.ok(probes.includes("resolved"));
   same(t, got, want);
+  assert.ok(probes.includes("resolved"));
 });
 
 test("a dead second RPC, as a browser sees it: an error naming it within 60 s, after a no-cors probe fails", async (t) => {
