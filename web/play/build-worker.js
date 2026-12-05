@@ -21,13 +21,25 @@ function open() {
   nest.setTail(unsealed(indexed, indexed.rows));
 }
 
-async function follow() {
-  let wait = FOLLOW_MS;
+// Sealing runs beside the head updates, never in front of them: it waits on the second RPC.
+let sealing = false;
+async function sealOn() {
+  sealing = true;
   try {
-    if (++cycle % SEAL_EVERY === 0 && (await advance(indexed, { rpc: indexed.rpc, second: indexed.second, stall: 0 }))) {
-      open();
+    // Reopened after each window, since sealing one replaces files the open `Nest` reads.
+    if (await advance(indexed, { rpc: indexed.rpc, second: indexed.second, stall: 0, progress: open })) {
       postMessage({ type: "sealed", finalized: indexed.sealedTo, segments: Object.values(indexed.manifest.tables).flat().length, tails: Object.keys(indexed.provisional).length });
     }
+  } catch (e) {
+    postMessage({ type: "sealed", error: String(e.message ?? e) });
+  }
+  sealing = false;
+}
+
+async function follow() {
+  let wait = FOLLOW_MS;
+  if (++cycle % SEAL_EVERY === 0 && !sealing) sealOn();
+  try {
     const { rows, to } = await headRows({ decoder: indexed.decoder, rpc: indexed.rpc, after: indexed.sealedTo });
     indexed.rows = rows;
     const kept = nest.setTail(unsealed(indexed, rows));
@@ -54,10 +66,15 @@ onmessage = async ({ data }) => {
         windowed: (from) => postMessage({ type: "window", from }),
         progress: (p) => postMessage({ type: "progress", ...p }),
         waiting: (e) => postMessage({ type: "waiting", ...e }),
+        fallback: (reason) => postMessage({ type: "fallback", reason }),
       });
       indexed = Object.assign(done, { files: data.files, rpc: data.rpc, second: data.second });
       views = sortedViews(data.files);
       open();
+      if (done.alone) {
+        postMessage({ type: "alone", reason: done.alone, from: done.sealedTo + 1, through: done.through, finalized: done.finalized, logs: done.logs, host: new URL(data.rpc).host });
+        return;
+      }
       postMessage({
         type: "indexed",
         finalized: done.finalized,

@@ -19,7 +19,7 @@ function note(rpc, ms, problem) {
 }
 
 /// Milliseconds: one request's time out, and how long one call goes on retrying a busy RPC.
-export const limits = { timeout: 10_000, patience: 60_000, silence: 30_000 };
+export const limits = { timeout: 10_000, patience: 60_000, silence: 30_000, dead: 30_000 };
 // A throttled call often answers 200 with this in the body, and "rate limit" reads as a range limit.
 export const THROTTLED = /rate.?limit|too many requests|compute units/i;
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
@@ -55,6 +55,31 @@ export function busy(r) {
   return r.ok && !r.json ? "an answer that was not JSON" : null;
 }
 
+/// A backfill's second RPC, by host, with the first as witness. See `gone`.
+export const witnesses = new Map();
+const mute = new Map();
+
+/// The error that ends a wait on a second RPC which has sent no HTTP answer at all for `limits.dead`,
+/// and sends none to a cheap request while the first RPC does; null otherwise. An RPC that answers
+/// busy is not dead, and with neither answering it is more likely this machine's network.
+async function gone(rpc, r, took) {
+  const host = new URL(rpc).host;
+  if (!r.failed) return void mute.delete(host);
+  const witness = witnesses.get(host);
+  if (!witness) return;
+  const now = Date.now();
+  let m = mute.get(host);
+  if (!m || now - m.last > 60_000) mute.set(host, (m = { since: now - took }));
+  m.last = now;
+  if (now - m.since < limits.dead) return;
+  const ask = (url) => post(url, { jsonrpc: "2.0", id: 0, method: "eth_chainId", params: [] });
+  const [it, other] = await Promise.all([ask(rpc), ask(witness)]);
+  if (!it.failed) return void mute.delete(host);
+  if (other.failed) return;
+  const s = Math.round((Date.now() - m.since) / 1000);
+  return Object.assign(new Error(`the second RPC, ${host}, is not answering: nothing from it in ${s} s while ${new URL(witness).host} answers (${r.failed})`), { dead: true });
+}
+
 /// Headers asked of a host at once: halved when it throttles, won back one batch at a time.
 const widths = new Map();
 
@@ -65,6 +90,8 @@ async function call(rpc, body) {
   for (let attempt = 1, timeouts = 0; ; attempt++) {
     const t0 = performance.now();
     const r = await post(rpc, body);
+    const dead = await gone(rpc, r, performance.now() - t0);
+    if (dead) { note(rpc, performance.now() - t0, r.failed); throw dead; }
     const why = busy(r);
     if (!why) {
       // A 4xx can still carry the RPC's reason, which is what says a range was too wide.
@@ -106,7 +133,7 @@ const hex = (n) => `0x${n.toString(16)}`;
 /// that is a fault.
 const WIDE = /range|limit|too many|exceed|max|response size|10000|query returned/i;
 export const refusedRange = (e, span) =>
-  span > 1 && !e?.transient && !THROTTLED.test(String(e?.message ?? e)) && (e?.code === -32603 || WIDE.test(String(e?.message ?? e)) || /timeout|timed out/i.test(String(e?.message ?? e)));
+  span > 1 && !e?.transient && !e?.dead && !THROTTLED.test(String(e?.message ?? e)) && (e?.code === -32603 || WIDE.test(String(e?.message ?? e)) || /timeout|timed out/i.test(String(e?.message ?? e)));
 
 /// The widest range an error names ("limited to 0 - 50 blocks", "max block range: 5000", or a suggested
 /// `[0x.., 0x..]`), or null.

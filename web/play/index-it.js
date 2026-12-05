@@ -3,7 +3,7 @@
 // finalized, with one hash, and return the same logs for it (finality.js); the light client's header
 // check is the published nest's tail, and over a backfill it costs more than the backfill (S6, §12).
 // Segments live in `store`, a Map of key to bytes, which a `Nest` reads as it reads the mirror.
-import { fetchTail, headBlock } from "./tail.js";
+import { fetchTail, headBlock, one, witnesses } from "./tail.js";
 import { agreedFinalized, agreedLogs } from "./finality.js";
 
 const WINDOW = 20000;
@@ -16,16 +16,57 @@ const STALL = 600_000;
 // `files` is the nest as path to text; `from` its first block, `ceiling` the last it may seal.
 // `progress(event)` hears each window. `recent` starts at most that many blocks back from the finalized
 // block instead, and `windowed(from)` hears where.
-export async function backfill({ w, files, from, rpc, second, span = 1800, ceiling = Infinity, store, recent, windowed = () => {}, progress = () => {}, waiting, log = () => {} }) {
-  if (recent) {
-    const head = await patience({ from: () => null, waiting })(() => agreedFinalized({ a: rpc, b: second, floor: 0 }));
-    if (head.reason) throw new Error(head.reason);
-    from = Math.max(from, Math.min(head.ceiling, ceiling) - recent + 1);
-    windowed(from);
+// If the second RPC is dead the state answered has `alone` set to why: nothing more is sealed, and
+// `fallback` hears that at once, before the first RPC's rows are fetched on their own.
+export async function backfill({ w, files, from, rpc, second, span = 1800, ceiling = Infinity, store, recent, windowed = () => {}, progress = () => {}, waiting, fallback = () => {}, log = () => {} }) {
+  let state;
+  const start = (finalized) => {
+    if (recent) {
+      from = Math.max(from, Math.min(finalized, ceiling) - recent + 1);
+      windowed(from);
+    }
+    state = begin({ w, files, from, span, store });
+  };
+  try {
+    witness(rpc, second);
+    if (recent) {
+      const head = await patience({ from: () => null, waiting })(() => agreedFinalized({ a: rpc, b: second, floor: 0 }));
+      if (head.reason) throw new Error(head.reason);
+      start(head.ceiling);
+    } else start();
+    await advance(state, { rpc, second, ceiling, progress, waiting, log });
+  } catch (e) {
+    if (!e.dead) throw e;
+    fallback(e.message);
+    const finalized = Number(BigInt((await one(rpc, "eth_getBlockByNumber", ["finalized", false])).number));
+    if (!state) start(finalized);
+    await alone(state, { rpc, ceiling: Math.min(finalized, ceiling), log });
+    state.alone = e.message;
   }
-  const state = begin({ w, files, from, span, store });
-  await advance(state, { rpc, second, ceiling, progress, waiting, log });
   return state;
+}
+
+function witness(rpc, second) {
+  const host = new URL(second).host;
+  if (host !== new URL(rpc).host) witnesses.set(host, rpc);
+}
+
+// How long the first RPC is fetched from on its own once the second is dead.
+const ALONE_MS = 30_000;
+
+// Rows past the seal from the first RPC alone, up to a window's worth of logs: held unsealed, since
+// no second RPC has agreed them. `state.through` is the last block they cover.
+async function alone(state, { rpc, ceiling, log }) {
+  const t0 = Date.now();
+  state.finalized = ceiling;
+  state.through = state.sealedTo;
+  for (let logs = 0; state.through < ceiling && logs < WINDOW_LOGS && Date.now() - t0 < ALONE_MS; ) {
+    const tail = await fetchTail({ rpc, decoder: state.decoder, from: state.through + 1, to: Math.min(ceiling, state.through + WINDOW), maxLogs: WINDOW_LOGS - logs, log });
+    for (const [t, rows] of Object.entries(tail.rows)) (state.pending[t] ??= []).push(...rows);
+    logs += tail.logs;
+    state.logs += tail.logs;
+    state.through = tail.to;
+  }
 }
 
 // Asks again after a busy RPC outlasts one request's patience. Nothing moves until a window is
@@ -75,6 +116,7 @@ export function begin({ w, files, from, span = 1800, store }) {
 // Seal from where `state` stopped to the block both RPCs call finalized (at most `ceiling`). Answers
 // whether anything new was sealed. Called again as finality advances.
 export async function advance(state, { rpc, second, ceiling = Infinity, stall = STALL, progress = () => {}, waiting = () => {}, log = () => {} }) {
+  witness(rpc, second);
   const t0 = Date.now();
   const spent = state.ms;
   let moved = t0;
@@ -165,6 +207,7 @@ export function storeFns(store) {
 export function unsealed(state, head = {}) {
   const out = {};
   for (const [t, rows] of Object.entries(state.pending)) if (rows.length) out[t] = [...rows];
-  for (const [t, rows] of Object.entries(head)) (out[t] ??= []).push(...rows);
+  // Head rows may have been asked for before the seal moved past some of them.
+  for (const [t, rows] of Object.entries(head)) (out[t] ??= []).push(...rows.filter((r) => JSON.parse(r).block_number > state.sealedTo));
   return JSON.stringify(out);
 }
