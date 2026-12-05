@@ -3,7 +3,7 @@
 // against the SHA-256 its key names, and kept in the origin-private file system.
 import init, { Nest, Decoder, Sealer, wasmMemory, verifyChain, verifyReceipts } from "./pkg/burrmill_wasm.js";
 import { prepare } from "./chart.js";
-import { fetchTail, headBlock, MARGIN } from "./tail.js";
+import { fetchTail, headBlock, MARGIN, one } from "./tail.js";
 import { agreedLogs } from "./finality.js";
 import { verifiedFinalized, verifiedCeiling, checkReceipts } from "./verified.js";
 import { budgetMiB, ANSWER_MB } from "./budget.js";
@@ -218,8 +218,7 @@ async function tail({ rpc }) {
 
 async function fetchAndBind(rpc) {
   const t = performance.now();
-  const reply = await (await fetch(rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "eth_chainId", params: [] }) })).json();
-  const served = Number(BigInt(reply.result));
+  const served = Number(BigInt(await one(rpc, "eth_chainId", [])));
   if (chainId && served !== chainId) throw new Error(`that RPC serves chain ${served}; this nest is on chain ${chainId}`);
   const cut = Math.max(0, cur.seed?.complete_through ?? 0, ...Object.values(JSON.parse(engine.covered())));
   const head = await headBlock(rpc);
@@ -361,8 +360,7 @@ async function seal({ rpc, second }) {
   if (!decoder) throw new Error(`no live tail: ${refused}`);
   const t = performance.now();
   for (const url of [rpc, second]) {
-    const reply = await (await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "eth_chainId", params: [] }) })).json();
-    const served = Number(BigInt(reply.result));
+    const served = Number(BigInt(await one(url, "eth_chainId", [])));
     if (served !== chainId) throw new Error(`${new URL(url).host} serves chain ${served}; this nest is on chain ${chainId}`);
   }
   const check = await startSealing();

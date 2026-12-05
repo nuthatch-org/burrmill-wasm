@@ -19,7 +19,7 @@ function note(rpc, ms, problem) {
 }
 
 /// Milliseconds: one request's time out, and how long one call goes on retrying a busy RPC.
-export const limits = { timeout: 10_000, patience: 60_000 };
+export const limits = { timeout: 10_000, patience: 60_000, silence: 30_000 };
 // A throttled call often answers 200 with this in the body, and "rate limit" reads as a range limit.
 export const THROTTLED = /rate.?limit|too many requests|compute units/i;
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
@@ -126,7 +126,7 @@ export function narrowed(e, span) {
 /// How many blocks to ask next, from `start`. A refusal lowers that for good. Silence may be only the
 /// RPC's bad minute, so what it took is won back by doubling, more slowly each time the wider ask goes
 /// unanswered too. With nothing heard since `since` + `stall` ms, the silence is thrown instead.
-export function spans(start, { since = Date.now(), stall = Infinity } = {}) {
+export function spans(start, { since = Date.now(), stall = limits.silence } = {}) {
   let size = start, cap = start, run = 0, need = 1, widened = false, heard = since;
   return {
     get size() { return size; },
