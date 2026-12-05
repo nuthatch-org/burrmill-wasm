@@ -46,12 +46,14 @@ function logAt(n, topic0) {
   };
 }
 
-export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, failOnce = null, dead = false, fail = null, throttle = null, maxRange = Infinity, silence = null, deafOver = Infinity, weth = null } = {}) {
+export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, failOnce = null, dead = false, fail = null, throttle = null, maxRange = Infinity, silence = null, deafOver = Infinity, slow = 0, weth = null } = {}) {
   const finalized = weth?.finalized ?? TO;
   // `asked` is every getLogs, answered or not; `silence` answers nothing for `ms` from the first one,
   // and `deafOver` never answers a getLogs wider than that.
   const stats = { hung: 0, failed: 0, refused: 0, tooWide: 0, logRequests: [], asked: [] };
   let silentSince = null;
+  // `hush()` stops every answer from now on.
+  let hushed = false;
   let backfillCalls = 0;
   let throttledSince = null;
   const server = http.createServer((req, res) => {
@@ -72,6 +74,7 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
     req.on("data", (d) => (text += d));
     req.on("end", () => {
       const { id, method, params } = JSON.parse(text);
+      if (hushed) return void stats.hung++;
       const ok = (result) => send(200, { jsonrpc: "2.0", id, result });
       const err = (code, message) => send(200, { jsonrpc: "2.0", id, error: { code, message } });
       if (method === "eth_getLogs") {
@@ -120,7 +123,7 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
           return setTimeout(() => ok(logs), weth.latency ?? 0);
         }
         for (let n = Math.ceil(from / EVERY) * EVERY; n <= Math.min(to, TO + 64); n += EVERY) logs.push(logAt(n, [topics[0]].flat()[0]));
-        return ok(logs);
+        return slow ? setTimeout(() => ok(logs), slow) : ok(logs);
       }
       err(-32601, `no method ${method}`);
     });
@@ -128,6 +131,7 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
   await new Promise((r) => server.listen(port, "127.0.0.1", r));
   return Object.assign(stats, {
     url: `http://127.0.0.1:${server.address().port}`,
+    hush: () => (hushed = true),
     close: () => (server.closeAllConnections(), server.close()),
   });
 }
