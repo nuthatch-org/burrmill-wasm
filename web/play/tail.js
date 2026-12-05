@@ -147,7 +147,7 @@ export function spans(start, { since = Date.now(), stall = limits.silence } = {}
 }
 
 /// Each block's timestamp from its header, a handful at a time.
-export async function headerTimes(rpc, blocks) {
+export async function headerTimes(rpc, blocks, reached = () => {}) {
   const out = {};
   const host = new URL(rpc).host;
   for (let i = 0; i < blocks.length; ) {
@@ -159,6 +159,7 @@ export async function headerTimes(rpc, blocks) {
       if (!heads[k]) throw new Error(`no header for block ${b}`);
       out[b] = Number(BigInt(heads[k].timestamp));
     });
+    reached("headers", i);
     // Unchanged only if nothing in this batch was throttled.
     if ((widths.get(host) ?? 10) === width && width < 10) widths.set(host, width + 1);
   }
@@ -166,7 +167,7 @@ export async function headerTimes(rpc, blocks) {
 }
 
 /// Stops short of `to` after the request that brings `maxLogs` logs, and answers the block it reached.
-export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, since, stall, log = () => {} }) {
+export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, since, stall, reached = () => {}, log = () => {} }) {
   if (to < from) return { rows: {}, logs: 0, undecoded: 0, removed: 0, checked: 0, from, to };
   const filter = JSON.parse(decoder.filter());
   const logs = [];
@@ -179,6 +180,7 @@ export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs 
       logs.push(...got);
       next = end + 1;
       ask.answered();
+      reached("logs", end);
       if (logs.length >= maxLogs) to = end;
     } catch (e) {
       if (refusedRange(e, end - next + 1)) { ask.refused(e, end - next + 1); log(`range refused, asking ${ask.size} blocks at a time`); continue; }
@@ -197,7 +199,7 @@ export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs 
     }
     const blocks = [...new Set(live.map((l) => Number(BigInt(l.blockNumber))))].sort((a, b) => a - b);
     const missing = blocks.filter((b) => times[b] === undefined);
-    Object.assign(times, await headerTimes(rpc, missing));
+    Object.assign(times, await headerTimes(rpc, missing, reached));
     const fetched = new Set(missing);
     const carried = blocks.filter((b) => !fetched.has(b));
     const sample = carried.filter((_, i) => i % Math.max(1, Math.floor(carried.length / SAMPLE)) === 0).slice(0, SAMPLE);

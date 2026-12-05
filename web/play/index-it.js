@@ -10,7 +10,7 @@ const WINDOW = 20000;
 // A window is cut short at this many logs: its logs, rows and their JSON are all held at once, and a
 // busy contract's 20,000 blocks were more than a JavaScript string can hold (nuthatch #2234).
 const WINDOW_LOGS = 20000;
-// How long a backfill waits on a busy RPC without sealing another window before it stops.
+// How long a backfill waits on a busy RPC with nothing new fetched or sealed before it stops.
 const STALL = 600_000;
 
 // `files` is the nest as path to text; `from` its first block, `ceiling` the last it may seal.
@@ -41,7 +41,7 @@ function patience({ since, from, stall = STALL, waiting = () => {} }) {
         if (Date.now() - moved + pause > stall) {
           // Following asks again by itself, so only a backfill says it stopped.
           if (!stall) throw e;
-          throw new Error(`stopped after ${Math.round((Date.now() - moved) / 1000)} s with nothing new sealed: ${e.message}`, { cause: e });
+          throw new Error(`stopped after ${Math.round((Date.now() - moved) / 1000)} s with nothing new fetched or sealed: ${e.message}`, { cause: e });
         }
         waiting({ from: from(), reason: e.message });
         await new Promise((res) => setTimeout(res, pause));
@@ -89,13 +89,16 @@ export async function advance(state, { rpc, second, ceiling = Infinity, stall = 
   const finalized = Math.min(head.ceiling, ceiling);
   state.finalized = finalized;
   const before = state.sealedTo;
+  // The farthest each fetch of this window has got. A retry going over the same ground is not progress.
+  let far = {};
+  const reached = (what, n) => { if (n > (far[what] ?? -1)) { far[what] = n; moved = Date.now(); } };
   // Narrowing on silence ends with the stall too, or a dead RPC is halved down to one block first.
   const bound = (since) => ({ since, stall: stall || STALL });
   for (let next = state.sealedTo + 1; next <= finalized; ) {
-    const tail = await patiently(() => fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, ...bound(moved), log }));
+    const tail = await patiently(() => fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, ...bound(moved), reached, log }));
     const end = tail.to;
     const fetched = Date.now();
-    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end, ...bound(fetched) }));
+    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end, ...bound(fetched), reached }));
     if (agreed.reason) throw new Error(agreed.reason);
     state.logs += tail.logs;
     state.sealer.push(JSON.stringify(tail.rows));
@@ -120,6 +123,7 @@ export async function advance(state, { rpc, second, ceiling = Infinity, stall = 
     for (const t of Object.keys(state.pending)) state.pending[t] = state.pending[t].filter((r) => JSON.parse(r).block_number > through);
     next = end + 1;
     moved = Date.now();
+    far = {};
     state.ms = spent + Date.now() - t0;
     progress({ through: end, finalized, logs: state.logs, segments: count(state.manifest), ms: state.ms });
   }

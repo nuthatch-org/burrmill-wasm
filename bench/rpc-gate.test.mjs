@@ -230,7 +230,7 @@ for (const [what, first, second] of [
     const asked = [...a.asked, ...b.asked].filter((r) => r.quiet);
     t.diagnostic(`stopped after ${s.toFixed(1)} s with a ${(stall ?? 600_000) / 1000} s stall, ${a.hung + b.hung} requests unanswered${asked.length ? `, narrowest ${Math.min(...asked.map((r) => r.span))} blocks` : ""}`);
     t.diagnostic(error?.message);
-    assert.match(error?.message ?? "", /nothing new sealed: 127\.0\.0\.1:\d+: (timed out twice|no answer)/);
+    assert.match(error?.message ?? "", /nothing new fetched or sealed: 127\.0\.0\.1:\d+: (timed out twice|no answer)/);
     assert.ok(s < (real ? 665 : 7), `${s.toFixed(1)} s`);
   });
 }
