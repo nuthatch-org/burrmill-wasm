@@ -141,6 +141,22 @@ async function check(width, state) {
 }
 
 const text = (sel) => js((s) => document.querySelector(s)?.textContent ?? "", sel);
+// The page with a contract added, over a pair of stubs of its own.
+async function open(width, height, second) {
+  const pair = await Promise.all([stub({ weth }), stub({ weth, ...second })]);
+  await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
+  await cdp("Page.navigate", { url: `${origin}${shell ? new URL(shell).pathname : "/play/build.html"}` });
+  await until(async () => (await text("#status")).startsWith("Ready"));
+  await js((a, b, address) => {
+    document.querySelector("#rpc").value = a;
+    document.querySelector("#second").value = b;
+    document.querySelector("#address").value = address;
+    document.querySelector("#add").click();
+  }, pair[0].url, pair[1].url, WETH.address);
+  await until(async () => (await text("#status")).startsWith("Added"));
+  await until(async () => (await text("#view-check")).length);
+  return pair;
+}
 try {
   if (shots) mkdirSync(shots, { recursive: true });
   for (const [width, height] of [[390, 844], [1280, 900]]) {
@@ -207,6 +223,45 @@ try {
     await until(async () => (await text("#qstatus")).includes("rows in"));
     console.log(`     ${await text("#qstatus")}; first rows:\n     ${await js(() => [...document.querySelectorAll("#result tr")].slice(0, 4).map((r) => [...r.children].map((c) => c.textContent).join(" | ")).join("\n     "))}`);
     await check(width, "dead second stopped");
+  }
+  // burrmill-wasm#38's review: the second RPC dies after something is sealed, and the first then answers
+  // 503. The page keeps what it has, says both, and answers a query over it.
+  for (const [width, height] of [[390, 844], [1440, 900]]) {
+    const [a, b] = await open(width, height, {});
+    await js(() => document.querySelector('input[name="range"][value="deployment"]').click());
+    await js(() => document.querySelector("#index").click());
+    await until(async () => (await text("#progress")).startsWith("Sealed through"), 120_000);
+    b.hush();
+    await until(async () => (await text("#progress")).startsWith("Stopped:"), 90_000);
+    a.down();
+    await until(async () => (await text("#progress")).includes("press Index again"), 120_000);
+    const said = await text("#progress");
+    const both = /the second RPC, \S+ is not answering.*The first RPC then failed too: \S+ HTTP 503.*agreed by both RPCs/.test(said);
+    await js(() => document.querySelector("#query").click());
+    await until(async () => (await text("#qstatus")).includes("rows in"));
+    failed += both ? 0 : 1;
+    console.log(`${both ? "ok  " : "FAIL"} ${width}px partial results, both errors\n     ${said}\n     ${await text("#qstatus")}`);
+    await check(width, "partial results");
+    if (shots) {
+      await js(() => document.querySelector("#progress").scrollIntoView({ behavior: "instant" }));
+      const png = await cdp("Page.captureScreenshot", {});
+      writeFileSync(join(shots, `${width}x${height}-partial-viewport.png`), Buffer.from(png.data, "base64"));
+    }
+    a.close();
+    b.close();
+  }
+  // A real browser against a second RPC whose 429s carry no CORS headers.
+  {
+    const [a, b] = await open(390, 844, { throttle: { after: 1, ms: 35_000, bare: true } });
+    const t0 = Date.now();
+    await js(() => document.querySelector("#index").click());
+    await until(async () => /^(Indexed|Stopped)/.test(await text("#progress")), 120_000);
+    const said = await text("#progress");
+    const ok = said.startsWith("Indexed") && b.refused > 0 && b.probes > 0;
+    failed += ok ? 0 : 1;
+    console.log(`${ok ? "ok  " : "FAIL"} 390px second RPC answers a 429 without CORS headers for 35 s: ${((Date.now() - t0) / 1000).toFixed(1)} s, ${b.refused} bare 429s, ${b.probes} no-cors probes answered\n     ${said}`);
+    a.close();
+    b.close();
   }
   console.log(`intro: ${await js(() => [...document.querySelectorAll("#out p")].find((p) => p.textContent.startsWith("This tab"))?.textContent)}`);
 } finally {

@@ -50,7 +50,11 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
   const finalized = weth?.finalized ?? TO;
   // `asked` is every getLogs, answered or not; `silence` answers nothing for `ms` from the first one,
   // and `deafOver` never answers a getLogs wider than that.
-  const stats = { hung: 0, failed: 0, refused: 0, tooWide: 0, logRequests: [], asked: [] };
+  const stats = { hung: 0, failed: 0, refused: 0, tooWide: 0, probes: 0, logRequests: [], asked: [] };
+  // `down(block)` answers 503 from now on, to every request or to a getLogs from `block` up.
+  let downFrom = null;
+  // A `bare` throttle answers its 429s, preflights and GETs included, without CORS headers.
+  const barred = () => throttle?.bare && throttledSince !== null && Date.now() - throttledSince < throttle.ms;
   let silentSince = null;
   // `hush()` stops every answer from now on.
   let hushed = false;
@@ -58,6 +62,10 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
   let throttledSince = null;
   const server = http.createServer((req, res) => {
     const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "content-type" };
+    if (req.method !== "POST" && barred()) {
+      if (req.method === "GET") stats.probes++;
+      return res.writeHead(429).end();
+    }
     if (req.method === "OPTIONS") return res.writeHead(204, cors).end();
     const send = (status, body, extra = {}) => res.writeHead(status, { ...cors, "Content-Type": "application/json", ...extra }).end(JSON.stringify(body));
     const hang = (what) => {
@@ -86,6 +94,7 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
       }
       if (silentSince !== null && Date.now() - silentSince < silence.ms) return void stats.hung++;
       if (method === "eth_getLogs" && stats.asked.at(-1).span > deafOver) return void stats.hung++;
+      if (downFrom !== null && (!downFrom || (method === "eth_getLogs" && Number(params[0].fromBlock) >= downFrom))) return send(503, { message: "unavailable" });
       if (hang(method)) return;
       if (failOnce === method && !stats.failed) return stats.failed++, send(503, { message: "unavailable" });
       if (fail === method) return send(503, { message: "unavailable" });
@@ -95,6 +104,7 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
         if (starts) throttledSince ??= Date.now();
         if (throttledSince !== null && Date.now() - throttledSince < throttle.ms) {
           stats.refused++;
+          if (throttle.bare) return res.writeHead(429).end();
           const after = throttle.retryAfter ? { "Retry-After": String(throttle.retryAfter), "Access-Control-Expose-Headers": "Retry-After" } : {};
           return send(429, { jsonrpc: "2.0", id, error: { code: 429, message: "Too Many Requests" } }, after);
         }
@@ -132,6 +142,7 @@ export async function stub({ port = 0, chain = 1, impl = null, hangOnce = null, 
   return Object.assign(stats, {
     url: `http://127.0.0.1:${server.address().port}`,
     hush: () => (hushed = true),
+    down: (block = 0) => (downFrom = block),
     close: () => (server.closeAllConnections(), server.close()),
   });
 }

@@ -374,3 +374,83 @@ test("while following, a second RPC gone silent does not hold up head updates fo
   assert.ok(heads.every((m) => !m.error));
   assert.match(failed?.error ?? "", new RegExp(`the second RPC, ${new URL(b.url).host}, is not answering`));
 });
+
+// burrmill-wasm#38's review.
+for (const [what, from] of [["its finality check", 0], ["a later window", FROM + 30_000]]) {
+  test(`the second RPC dies and the first fails at ${what}: what was sealed and fetched is answered, with both errors`, async (t) => {
+    quickly(t, { patience: 1500, dead: 1000 });
+    const [a, b] = await pair(t);
+    const store = new Map();
+    const state = await timed(t, within(40_000, backfill({ w, files, from: FROM, span: 1800, rpc: a.url, second: b.url, store, progress: () => b.hush(), fallback: () => a.down(from) })));
+    t.diagnostic(`sealed through ${state.sealedTo}, first RPC alone through ${state.through}, ${state.logs} logs`);
+    t.diagnostic(`second: ${state.alone}`);
+    t.diagnostic(`first:  ${state.aloneFailed}`);
+    assert.equal(state.sealedTo, FROM + 19_999);
+    assert.equal(state.through, from ? from - 1 : state.sealedTo);
+    assert.match(state.alone, new RegExp(`the second RPC, ${new URL(b.url).host}, is not answering`));
+    assert.match(state.aloneFailed, new RegExp(`${new URL(a.url).host}: HTTP 503`));
+    const { size, read } = storeFns(store);
+    const nest = new w.Nest(size, read, "", openable(state), files["schema.json"]);
+    nest.setTail(unsealed(state));
+    const table = JSON.parse(files["schema.json"]).tables[0].table;
+    const top = JSON.parse((await nest.queryLines(`SELECT max(block_number) AS n FROM "${table}"`)).split("\n")[0]).n;
+    assert.equal(Number(top), Math.floor(state.through / 97) * 97);
+  });
+}
+
+// The page's worker, told by the first RPC's 503 at once that nothing more can be had.
+test("Index it with a dead second RPC and a first RPC that then fails: the page gets the state and both errors", async (t) => {
+  const [a] = await pair(t);
+  const page = builder(t);
+  page.index(a, "http://127.0.0.1:1");
+  await page.next((m) => m.type === "fallback", 60_000);
+  a.down();
+  const done = await page.next((m) => m.type === "alone" || m.type === "error", 90_000);
+  t.diagnostic(`after ${done.s.toFixed(1)} s: ${done.type}: ${done.reason ?? done.error} | first: ${done.failed}`);
+  assert.equal(done.type, "alone");
+  assert.match(done.reason, /the second RPC, 127\.0\.0\.1:1, is not answering/);
+  assert.match(done.failed, /HTTP 503/);
+});
+
+// What a browser does with an answer that lacks CORS headers. Node's fetch has no CORS to enforce.
+function asBrowser(t, probes) {
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const probe = init?.mode === "no-cors";
+    try {
+      const r = await real(url, init);
+      if (probe) probes.push("resolved");
+      else if (!r.headers.has("access-control-allow-origin")) throw new TypeError("Failed to fetch");
+      return r;
+    } catch (e) {
+      if (probe) probes.push("rejected");
+      throw e;
+    }
+  };
+  t.after(() => (globalThis.fetch = real));
+}
+
+// 35 s, so that a request still fails past the 30 s at which a silent host is judged.
+test("the second RPC answers 429 without CORS headers for 35 s then recovers: the backfill finishes", async (t) => {
+  const want = await unthrottled();
+  const probes = [];
+  asBrowser(t, probes);
+  const [a, b] = await pair(t, {}, { throttle: { after: 4, ms: 35_000, bare: true } });
+  const got = await timed(t, within(90_000, index(a, b)));
+  t.diagnostic(`${b.refused} requests answered a bare 429; no-cors probes: ${probes.join(", ")}`);
+  assert.ok(probes.includes("resolved"));
+  same(t, got, want);
+});
+
+test("a dead second RPC, as a browser sees it: an error naming it within 60 s, after a no-cors probe fails", async (t) => {
+  const probes = [];
+  asBrowser(t, probes);
+  const [a] = await pair(t);
+  const t0 = performance.now();
+  const state = await timed(t, within(90_000, backfill({ w, files, from: FROM, span: 1800, rpc: a.url, second: "http://127.0.0.1:1", store: new Map() })));
+  const s = (performance.now() - t0) / 1000;
+  t.diagnostic(`${state.alone}; no-cors probes: ${probes.join(", ")}`);
+  assert.match(state.alone ?? "", /the second RPC, 127\.0\.0\.1:1, is not answering/);
+  assert.deepEqual(probes, ["rejected"]);
+  assert.ok(s < 60, `${s.toFixed(1)} s`);
+});
