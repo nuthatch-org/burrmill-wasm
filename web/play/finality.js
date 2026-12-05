@@ -8,7 +8,7 @@ const hex = (n) => `0x${n.toString(16)}`;
 const num = (h) => Number(BigInt(h));
 const header = (rpc, tag) => one(rpc, "eth_getBlockByNumber", [typeof tag === "number" ? hex(tag) : tag, false]);
 
-async function getLogs(rpc, filter, from, to, bound) {
+async function getLogs(rpc, filter, from, to, bound, reached = () => {}) {
   const out = [];
   let next = from;
   // Asked as the first RPC asks it, a window at a time: one call for the whole range is what slow
@@ -20,6 +20,7 @@ async function getLogs(rpc, filter, from, to, bound) {
       out.push(...(await one(rpc, "eth_getLogs", [{ ...filter, fromBlock: hex(next), toBlock: hex(end) }])));
       next = end + 1;
       ask.answered();
+      reached("agreed", end);
     } catch (e) {
       if (refusedRange(e, end - next + 1)) { ask.refused(e, end - next + 1); continue; }
       throw e;
@@ -64,8 +65,8 @@ export async function agreedFinalized({ a, b, floor }) {
 
 /// `ceiling`, or the block before the first in `(floor, ceiling]` for which `b` does not return
 /// exactly `logs`, or gives another timestamp than `times` (block to unix seconds, as sealed).
-export async function agreedLogs({ b, logs, times = {}, filter, floor, ceiling, since, stall }) {
-  const got = await getLogs(b, filter, floor + 1, ceiling, { since, stall });
+export async function agreedLogs({ b, logs, times = {}, filter, floor, ceiling, since, stall, reached }) {
+  const got = await getLogs(b, filter, floor + 1, ceiling, { since, stall }, reached);
   const ours = byBlock(logs, floor, ceiling);
   const theirs = byBlock(got, floor, ceiling);
   const blocks = [...new Set([...ours.keys(), ...theirs.keys()])].sort((x, y) => x - y);

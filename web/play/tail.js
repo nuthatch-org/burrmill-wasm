@@ -19,7 +19,7 @@ function note(rpc, ms, problem) {
 }
 
 /// Milliseconds: one request's time out, and how long one call goes on retrying a busy RPC.
-export const limits = { timeout: 10_000, patience: 60_000 };
+export const limits = { timeout: 10_000, patience: 60_000, silence: 30_000, dead: 30_000 };
 // A throttled call often answers 200 with this in the body, and "rate limit" reads as a range limit.
 export const THROTTLED = /rate.?limit|too many requests|compute units/i;
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
@@ -55,6 +55,36 @@ export function busy(r) {
   return r.ok && !r.json ? "an answer that was not JSON" : null;
 }
 
+/// A backfill's second RPC, by host, with the first as witness. See `gone`.
+export const witnesses = new Map();
+const mute = new Map();
+
+/// The error that ends a wait on a second RPC which has sent no HTTP answer at all for `limits.dead`,
+/// and sends none to a cheap request while the first RPC does; null otherwise. An RPC that answers
+/// busy is not dead, and with neither answering it is more likely this machine's network. A 429 without
+/// CORS headers also reads as no answer, but a no-cors request to its host still resolves.
+async function gone(rpc, r, took) {
+  const host = new URL(rpc).host;
+  if (!r.failed) return void mute.delete(host);
+  const witness = witnesses.get(host);
+  if (!witness) return;
+  const now = Date.now();
+  let m = mute.get(host);
+  if (!m || now - m.last > 60_000) mute.set(host, (m = { since: now - took }));
+  m.last = now;
+  if (now - m.since < limits.dead) return;
+  const ask = (url) => post(url, { jsonrpc: "2.0", id: 0, method: "eth_chainId", params: [] });
+  const [it, other] = await Promise.all([ask(rpc), ask(witness)]);
+  if (!it.failed) return void mute.delete(host);
+  if (other.failed) return;
+  if (!it.timedOut && !(await request(rpc, { mode: "no-cors" })).failed) {
+    r.throttled = true;
+    return void mute.delete(host);
+  }
+  const s = Math.round((Date.now() - m.since) / 1000);
+  return Object.assign(new Error(`the second RPC, ${host}, is not answering: nothing from it in ${s} s while ${new URL(witness).host} answers (${r.failed})`), { dead: true });
+}
+
 /// Headers asked of a host at once: halved when it throttles, won back one batch at a time.
 const widths = new Map();
 
@@ -65,6 +95,8 @@ async function call(rpc, body) {
   for (let attempt = 1, timeouts = 0; ; attempt++) {
     const t0 = performance.now();
     const r = await post(rpc, body);
+    const dead = await gone(rpc, r, performance.now() - t0);
+    if (dead) { note(rpc, performance.now() - t0, r.failed); throw dead; }
     const why = busy(r);
     if (!why) {
       // A 4xx can still carry the RPC's reason, which is what says a range was too wide.
@@ -74,7 +106,7 @@ async function call(rpc, body) {
       return r.json;
     }
     note(rpc, performance.now() - t0, why);
-    const throttled = r.status === 429 || THROTTLED.test(why);
+    const throttled = r.throttled || r.status === 429 || THROTTLED.test(why);
     if (throttled) widths.set(host, Math.max(1, Math.floor((widths.get(host) ?? 10) / 2)));
     // A wide range that twice gets no answer is better narrowed than asked a third time.
     if (r.timedOut && body.method === "eth_getLogs" && ++timeouts === 2) {
@@ -84,7 +116,7 @@ async function call(rpc, body) {
     const pause = r.retryAfter ?? Math.min(throttled ? 16_000 : 8000, 500 * 2 ** (attempt - 1));
     // A 403 is as often a refusal as a busy moment, so it gets few tries.
     if (Date.now() - start + pause > limits.patience || (r.status === 403 && attempt === 6)) {
-      throw Object.assign(new Error(`${host}: ${why}, ${attempt} time${attempt === 1 ? "" : "s"}`), { transient: r.status !== 403 });
+      throw Object.assign(new Error(`${host}: ${why}, ${attempt} time${attempt === 1 ? "" : "s"}`), { transient: r.status !== 403, retryAfter: r.retryAfter });
     }
     await sleep(pause);
   }
@@ -106,7 +138,7 @@ const hex = (n) => `0x${n.toString(16)}`;
 /// that is a fault.
 const WIDE = /range|limit|too many|exceed|max|response size|10000|query returned/i;
 export const refusedRange = (e, span) =>
-  span > 1 && !e?.transient && !THROTTLED.test(String(e?.message ?? e)) && (e?.code === -32603 || WIDE.test(String(e?.message ?? e)) || /timeout|timed out/i.test(String(e?.message ?? e)));
+  span > 1 && !e?.transient && !e?.dead && !THROTTLED.test(String(e?.message ?? e)) && (e?.code === -32603 || WIDE.test(String(e?.message ?? e)) || /timeout|timed out/i.test(String(e?.message ?? e)));
 
 /// The widest range an error names ("limited to 0 - 50 blocks", "max block range: 5000", or a suggested
 /// `[0x.., 0x..]`), or null.
@@ -126,7 +158,7 @@ export function narrowed(e, span) {
 /// How many blocks to ask next, from `start`. A refusal lowers that for good. Silence may be only the
 /// RPC's bad minute, so what it took is won back by doubling, more slowly each time the wider ask goes
 /// unanswered too. With nothing heard since `since` + `stall` ms, the silence is thrown instead.
-export function spans(start, { since = Date.now(), stall = Infinity } = {}) {
+export function spans(start, { since = Date.now(), stall = limits.silence } = {}) {
   let size = start, cap = start, run = 0, need = 1, widened = false, heard = since;
   return {
     get size() { return size; },
@@ -147,7 +179,7 @@ export function spans(start, { since = Date.now(), stall = Infinity } = {}) {
 }
 
 /// Each block's timestamp from its header, a handful at a time.
-export async function headerTimes(rpc, blocks) {
+export async function headerTimes(rpc, blocks, reached = () => {}) {
   const out = {};
   const host = new URL(rpc).host;
   for (let i = 0; i < blocks.length; ) {
@@ -159,6 +191,7 @@ export async function headerTimes(rpc, blocks) {
       if (!heads[k]) throw new Error(`no header for block ${b}`);
       out[b] = Number(BigInt(heads[k].timestamp));
     });
+    reached("headers", i);
     // Unchanged only if nothing in this batch was throttled.
     if ((widths.get(host) ?? 10) === width && width < 10) widths.set(host, width + 1);
   }
@@ -166,7 +199,7 @@ export async function headerTimes(rpc, blocks) {
 }
 
 /// Stops short of `to` after the request that brings `maxLogs` logs, and answers the block it reached.
-export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, since, stall, log = () => {} }) {
+export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, since, stall, reached = () => {}, log = () => {} }) {
   if (to < from) return { rows: {}, logs: 0, undecoded: 0, removed: 0, checked: 0, from, to };
   const filter = JSON.parse(decoder.filter());
   const logs = [];
@@ -179,6 +212,7 @@ export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs 
       logs.push(...got);
       next = end + 1;
       ask.answered();
+      reached("logs", end);
       if (logs.length >= maxLogs) to = end;
     } catch (e) {
       if (refusedRange(e, end - next + 1)) { ask.refused(e, end - next + 1); log(`range refused, asking ${ask.size} blocks at a time`); continue; }
@@ -197,7 +231,7 @@ export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs 
     }
     const blocks = [...new Set(live.map((l) => Number(BigInt(l.blockNumber))))].sort((a, b) => a - b);
     const missing = blocks.filter((b) => times[b] === undefined);
-    Object.assign(times, await headerTimes(rpc, missing));
+    Object.assign(times, await headerTimes(rpc, missing, reached));
     const fetched = new Set(missing);
     const carried = blocks.filter((b) => !fetched.has(b));
     const sample = carried.filter((_, i) => i % Math.max(1, Math.floor(carried.length / SAMPLE)) === 0).slice(0, SAMPLE);

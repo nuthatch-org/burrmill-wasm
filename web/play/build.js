@@ -314,6 +314,13 @@ function table(text) {
   return lines.length;
 }
 
+function offerQuery() {
+  $("query-box").hidden = false;
+  if ($("q").value) return;
+  const first = JSON.parse(state.files["schema.json"]).tables[0]?.table;
+  $("q").value = first ? `SELECT * FROM "${first}" ORDER BY block_number DESC LIMIT 20` : "SELECT 1";
+}
+
 function indexIt() {
   if (state.contracts.some((c) => c.start_block == null)) {
     status("Set a start block for every contract first: Sourcify had no deploy block for one.", true);
@@ -353,19 +360,26 @@ function indexIt() {
       say($("progress"), `Sealed through ${m.through} of ${m.finalized}: ${m.logs} logs, ${m.segments} segments, ${(m.ms / 1000).toFixed(1)} s`);
     } else if (m.type === "waiting") {
       say($("progress"), `Waiting on a busy RPC (${m.reason}). ${m.from == null ? "It will ask again" : `It will resume from block ${m.from}`} on its own.`);
+    } else if (m.type === "fallback") {
+      say($("progress"), `Stopped: ${m.reason}. Nothing more can be sealed without it. Fetching from the first RPC alone…`);
+    } else if (m.type === "alone") {
+      $("index").disabled = false;
+      $("index").textContent = "Index again";
+      const agreed = m.from > from ? `Blocks ${from} to ${m.from - 1} were agreed by both RPCs and are queryable below. ` : "";
+      const rows = m.through >= m.from ? `Blocks ${m.from} to ${m.through}${m.through < m.finalized ? ` of ${m.finalized}` : ""} come from ${m.host} alone: unsealed, unchecked and queryable below. ` : "";
+      const failed = m.failed ? ` The first RPC then failed too: ${m.failed}.` : "";
+      say($("progress"), `Stopped: ${m.reason}.${failed} ${m.logs} logs indexed. ${agreed}${rows}Replace the second RPC${m.failed ? ", check the first" : ""} and press Index again.`);
+      offerQuery();
     } else if (m.type === "indexed") {
       $("index").disabled = false;
       $("index").textContent = "Index again";
       say($("progress"), `Indexed ${m.logs} logs from block ${from} to finalized block ${m.finalized}: ${m.segments} full segments (${(m.bytes / 1024).toFixed(0)} KiB)${m.tails ? ` and ${m.tails} tails, a table's newest rows sealed but still growing` : ""}, in ${(m.ms / 1000).toFixed(1)} s, ${m.mem_mib} MiB of wasm memory. Following the head.`);
-      $("query-box").hidden = false;
-      if (!$("q").value) {
-        const first = JSON.parse(state.files["schema.json"]).tables[0]?.table;
-        $("q").value = first ? `SELECT * FROM "${first}" ORDER BY block_number DESC LIMIT 20` : "SELECT 1";
-      }
+      offerQuery();
     } else if (m.type === "rpc") {
       showRpcs(m.hosts);
     } else if (m.type === "sealed") {
-      say($("sealed"), `Finality moved: sealed through block ${m.finalized} (${new Date().toLocaleTimeString()}), ${m.segments} full segments and ${m.tails} tails.`);
+      if (m.recovered) say($("sealed"), "");
+      else say($("sealed"), m.error ? `Not sealing: ${m.error}. The head is still followed; sealing is tried again each minute.` : `Finality moved: sealed through block ${m.finalized} (${new Date().toLocaleTimeString()}), ${m.segments} full segments and ${m.tails} tails.`);
     } else if (m.type === "head") {
       const line = $("progress").textContent.replace(/ (Following the head|Head) .*$/, "");
       say($("progress"), m.error ? `${line} Head: ${m.error}` : `${line} Head ${m.head}, ${m.unsealed} unsealed rows on top.`);
