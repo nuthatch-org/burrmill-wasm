@@ -17,7 +17,8 @@ const STALL = 600_000;
 // `progress(event)` hears each window. `recent` starts at most that many blocks back from the finalized
 // block instead, and `windowed(from)` hears where.
 // If the second RPC is dead the state answered has `alone` set to why: nothing more is sealed, and
-// `fallback` hears that at once, before the first RPC's rows are fetched on their own.
+// `fallback` hears that at once, before the first RPC's rows are fetched on their own. Should the first
+// RPC fail then too, `aloneFailed` says why and the state holds what it had.
 export async function backfill({ w, files, from, rpc, second, span = 1800, ceiling = Infinity, store, recent, windowed = () => {}, progress = () => {}, waiting, fallback = () => {}, log = () => {} }) {
   let state;
   const start = (finalized) => {
@@ -38,9 +39,16 @@ export async function backfill({ w, files, from, rpc, second, span = 1800, ceili
   } catch (e) {
     if (!e.dead) throw e;
     fallback(e.message);
-    const finalized = Number(BigInt((await one(rpc, "eth_getBlockByNumber", ["finalized", false])).number));
-    if (!state) start(finalized);
-    await alone(state, { rpc, ceiling: Math.min(finalized, ceiling), log });
+    try {
+      const finalized = Number(BigInt((await one(rpc, "eth_getBlockByNumber", ["finalized", false])).number));
+      if (!state) start(finalized);
+      await alone(state, { rpc, ceiling: Math.min(finalized, ceiling), log });
+    } catch (f) {
+      // A recent window that never learnt the finalized block has nothing, from `from`.
+      state ??= begin({ w, files, from, span, store });
+      state.through ??= state.sealedTo;
+      state.aloneFailed = f.message;
+    }
     state.alone = e.message;
   }
   return state;
@@ -51,8 +59,10 @@ function witness(rpc, second) {
   if (host !== new URL(rpc).host) witnesses.set(host, rpc);
 }
 
-// How long the first RPC is fetched from on its own once the second is dead.
+// How long the first RPC is fetched from on its own once the second is dead. A short step, so that
+// the time is checked often and a failure loses little.
 const ALONE_MS = 30_000;
+const ALONE_STEP = 2000;
 
 // Rows past the seal from the first RPC alone, up to a window's worth of logs: held unsealed, since
 // no second RPC has agreed them. `state.through` is the last block they cover.
@@ -61,7 +71,7 @@ async function alone(state, { rpc, ceiling, log }) {
   state.finalized = ceiling;
   state.through = state.sealedTo;
   for (let logs = 0; state.through < ceiling && logs < WINDOW_LOGS && Date.now() - t0 < ALONE_MS; ) {
-    const tail = await fetchTail({ rpc, decoder: state.decoder, from: state.through + 1, to: Math.min(ceiling, state.through + WINDOW), maxLogs: WINDOW_LOGS - logs, log });
+    const tail = await fetchTail({ rpc, decoder: state.decoder, from: state.through + 1, to: Math.min(ceiling, state.through + ALONE_STEP), maxLogs: WINDOW_LOGS - logs, log });
     for (const [t, rows] of Object.entries(tail.rows)) (state.pending[t] ??= []).push(...rows);
     logs += tail.logs;
     state.logs += tail.logs;

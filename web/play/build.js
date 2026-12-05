@@ -365,8 +365,10 @@ function indexIt() {
     } else if (m.type === "alone") {
       $("index").disabled = false;
       $("index").textContent = "Index again";
-      const rows = m.through >= m.from ? `Blocks ${m.from} to ${m.through}${m.through < m.finalized ? ` of ${m.finalized}` : ""} come from ${m.host} alone: unsealed, unchecked and queryable below.` : "";
-      say($("progress"), `Stopped: ${m.reason}. ${m.logs} logs indexed. ${rows} Replace the second RPC and press Index again.`);
+      const agreed = m.from > from ? `Blocks ${from} to ${m.from - 1} were agreed by both RPCs and are queryable below. ` : "";
+      const rows = m.through >= m.from ? `Blocks ${m.from} to ${m.through}${m.through < m.finalized ? ` of ${m.finalized}` : ""} come from ${m.host} alone: unsealed, unchecked and queryable below. ` : "";
+      const failed = m.failed ? ` The first RPC then failed too: ${m.failed}.` : "";
+      say($("progress"), `Stopped: ${m.reason}.${failed} ${m.logs} logs indexed. ${agreed}${rows}Replace the second RPC${m.failed ? ", check the first" : ""} and press Index again.`);
       offerQuery();
     } else if (m.type === "indexed") {
       $("index").disabled = false;

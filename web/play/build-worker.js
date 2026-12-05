@@ -75,7 +75,7 @@ onmessage = async ({ data }) => {
       views = sortedViews(data.files);
       open();
       if (done.alone) {
-        postMessage({ type: "alone", reason: done.alone, from: done.sealedTo + 1, through: done.through, finalized: done.finalized, logs: done.logs, host: new URL(data.rpc).host });
+        postMessage({ type: "alone", reason: done.alone, failed: done.aloneFailed, from: done.sealedTo + 1, through: done.through, finalized: done.finalized, logs: done.logs, host: new URL(data.rpc).host });
         return;
       }
       postMessage({
