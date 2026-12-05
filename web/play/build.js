@@ -376,7 +376,8 @@ function indexIt() {
     } else if (m.type === "rpc") {
       showRpcs(m.hosts);
     } else if (m.type === "sealed") {
-      say($("sealed"), m.error ? `Not sealing: ${m.error}. The head is still followed; sealing is tried again each minute.` : `Finality moved: sealed through block ${m.finalized} (${new Date().toLocaleTimeString()}), ${m.segments} full segments and ${m.tails} tails.`);
+      if (m.recovered) say($("sealed"), "");
+      else say($("sealed"), m.error ? `Not sealing: ${m.error}. The head is still followed; sealing is tried again each minute.` : `Finality moved: sealed through block ${m.finalized} (${new Date().toLocaleTimeString()}), ${m.segments} full segments and ${m.tails} tails.`);
     } else if (m.type === "head") {
       const line = $("progress").textContent.replace(/ (Following the head|Head) .*$/, "");
       say($("progress"), m.error ? `${line} Head: ${m.error}` : `${line} Head ${m.head}, ${m.unsealed} unsealed rows on top.`);

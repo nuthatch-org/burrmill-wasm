@@ -23,14 +23,17 @@ function open() {
 
 // Sealing runs beside the head updates, never in front of them: it waits on the second RPC.
 let sealing = false;
+let unsealable = false;
 async function sealOn() {
   sealing = true;
   try {
     // Reopened after each window, since sealing one replaces files the open `Nest` reads.
     if (await advance(indexed, { rpc: indexed.rpc, second: indexed.second, stall: 0, progress: open })) {
       postMessage({ type: "sealed", finalized: indexed.sealedTo, segments: Object.values(indexed.manifest.tables).flat().length, tails: Object.keys(indexed.provisional).length });
-    }
+    } else if (unsealable) postMessage({ type: "sealed", recovered: true });
+    unsealable = false;
   } catch (e) {
+    unsealable = true;
     postMessage({ type: "sealed", error: String(e.message ?? e) });
   }
   sealing = false;
