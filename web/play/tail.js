@@ -61,7 +61,8 @@ const mute = new Map();
 
 /// The error that ends a wait on a second RPC which has sent no HTTP answer at all for `limits.dead`,
 /// and sends none to a cheap request while the first RPC does; null otherwise. An RPC that answers
-/// busy is not dead, and with neither answering it is more likely this machine's network.
+/// busy is not dead, and with neither answering it is more likely this machine's network. A 429 without
+/// CORS headers also reads as no answer, but a no-cors request to its host still resolves.
 async function gone(rpc, r, took) {
   const host = new URL(rpc).host;
   if (!r.failed) return void mute.delete(host);
@@ -76,6 +77,10 @@ async function gone(rpc, r, took) {
   const [it, other] = await Promise.all([ask(rpc), ask(witness)]);
   if (!it.failed) return void mute.delete(host);
   if (other.failed) return;
+  if (!it.timedOut && !(await request(rpc, { mode: "no-cors" })).failed) {
+    r.throttled = true;
+    return void mute.delete(host);
+  }
   const s = Math.round((Date.now() - m.since) / 1000);
   return Object.assign(new Error(`the second RPC, ${host}, is not answering: nothing from it in ${s} s while ${new URL(witness).host} answers (${r.failed})`), { dead: true });
 }
@@ -101,7 +106,7 @@ async function call(rpc, body) {
       return r.json;
     }
     note(rpc, performance.now() - t0, why);
-    const throttled = r.status === 429 || THROTTLED.test(why);
+    const throttled = r.throttled || r.status === 429 || THROTTLED.test(why);
     if (throttled) widths.set(host, Math.max(1, Math.floor((widths.get(host) ?? 10) / 2)));
     // A wide range that twice gets no answer is better narrowed than asked a third time.
     if (r.timedOut && body.method === "eth_getLogs" && ++timeouts === 2) {
