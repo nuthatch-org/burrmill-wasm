@@ -22,6 +22,7 @@ function open() {
 }
 
 async function follow() {
+  let wait = FOLLOW_MS;
   try {
     if (++cycle % SEAL_EVERY === 0 && (await advance(indexed, { rpc: indexed.rpc, second: indexed.second, stall: 0 }))) {
       open();
@@ -33,8 +34,9 @@ async function follow() {
     postMessage({ type: "head", head: to, unsealed: kept });
   } catch (e) {
     postMessage({ type: "head", error: String(e.message ?? e) });
+    wait = Math.max(wait, e.retryAfter ?? 0);
   }
-  setTimeout(follow, FOLLOW_MS);
+  setTimeout(follow, wait);
 }
 
 const sortedViews = (files) =>

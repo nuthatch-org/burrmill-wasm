@@ -84,7 +84,7 @@ async function call(rpc, body) {
     const pause = r.retryAfter ?? Math.min(throttled ? 16_000 : 8000, 500 * 2 ** (attempt - 1));
     // A 403 is as often a refusal as a busy moment, so it gets few tries.
     if (Date.now() - start + pause > limits.patience || (r.status === 403 && attempt === 6)) {
-      throw Object.assign(new Error(`${host}: ${why}, ${attempt} time${attempt === 1 ? "" : "s"}`), { transient: r.status !== 403 });
+      throw Object.assign(new Error(`${host}: ${why}, ${attempt} time${attempt === 1 ? "" : "s"}`), { transient: r.status !== 403, retryAfter: r.retryAfter });
     }
     await sleep(pause);
   }

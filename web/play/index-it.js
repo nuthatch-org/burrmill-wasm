@@ -35,7 +35,7 @@ function patience({ since, from, stall = STALL, waiting = () => {} }) {
   return async (what) => {
     for (let n = 0; ; n++) {
       try { return await what(); } catch (e) {
-        const pause = Math.min(30_000, 2000 * 2 ** n);
+        const pause = Math.max(e.retryAfter ?? 0, Math.min(30_000, 2000 * 2 ** n));
         const moved = since?.() ?? t0;
         if (!e.transient) throw e;
         if (Date.now() - moved + pause > stall) {
