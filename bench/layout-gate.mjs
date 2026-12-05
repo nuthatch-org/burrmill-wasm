@@ -177,6 +177,37 @@ try {
     await sleep(3000);
     await check(width, "errors");
   }
+  // burrmill-wasm#35: a second RPC nothing listens on. Indexing ends in an error naming it, within
+  // 60 s of "Index it", and the first RPC's rows still answer a query.
+  for (const [width, height] of [[390, 844], [1440, 900]]) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
+    await cdp("Page.navigate", { url: `${origin}${shell ? new URL(shell).pathname : "/play/build.html"}` });
+    await until(async () => (await text("#status")).startsWith("Ready"));
+    await js((a, address) => {
+      document.querySelector("#rpc").value = a;
+      document.querySelector("#second").value = "https://127.0.0.1:1";
+      document.querySelector("#address").value = address;
+      document.querySelector("#add").click();
+    }, rpcs[0].url, WETH.address);
+    await until(async () => (await text("#status")).startsWith("Added"));
+    const t0 = Date.now();
+    const since = () => ((Date.now() - t0) / 1000).toFixed(1);
+    await js(() => document.querySelector("#index").click());
+    await sleep(15_000);
+    console.log(`     at ${since()} s: ${await text("#progress")}\n     ${await js(() => document.querySelector("#sealed").nextElementSibling?.innerText)}`);
+    await check(width, "dead second waiting");
+    await until(async () => (await text("#progress")).startsWith("Stopped:"), 60_000);
+    const s = since();
+    await until(async () => (await text("#progress")).includes("Replace the second RPC"), 60_000);
+    const said = await text("#progress");
+    const named = /the second RPC, 127\.0\.0\.1:1, is not answering/.test(said) && Number(s) <= 60;
+    failed += named ? 0 : 1;
+    console.log(`${named ? "ok  " : "FAIL"} ${width}px "Index it" to the error: ${s} s\n     ${said}`);
+    await js(() => document.querySelector("#query").click());
+    await until(async () => (await text("#qstatus")).includes("rows in"));
+    console.log(`     ${await text("#qstatus")}; first rows:\n     ${await js(() => [...document.querySelectorAll("#result tr")].slice(0, 4).map((r) => [...r.children].map((c) => c.textContent).join(" | ")).join("\n     "))}`);
+    await check(width, "dead second stopped");
+  }
   console.log(`intro: ${await js(() => [...document.querySelectorAll("#out p")].find((p) => p.textContent.startsWith("This tab"))?.textContent)}`);
 } finally {
   ws.close();
