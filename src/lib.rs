@@ -403,3 +403,6 @@ mod bindings {
         JsError::new(&e.to_string())
     }
 }
+
+#[cfg(test)]
+mod checkpoint_tests;
