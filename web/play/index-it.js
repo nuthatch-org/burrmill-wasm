@@ -202,8 +202,10 @@ export async function headRows({ decoder, rpc, after }) {
 
 // A `Nest` over `store`, as the worker opens the mirror's.
 export function storeFns(store) {
+  // A later seal can delete provisional files while this Nest is reading them. Share the immutable bytes.
+  const snapshot = new Map(store);
   const get = (key) => {
-    const b = store.get(key);
+    const b = snapshot.get(key);
     if (!b) throw new Error(`no segment ${key}`);
     return b;
   };
