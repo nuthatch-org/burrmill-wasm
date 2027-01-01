@@ -107,7 +107,6 @@ export function begin({ w, files, from, span = 1800, store }) {
   const decoder = new w.Decoder(files["nuthatch.toml"], JSON.stringify(abis));
   return {
     decoder,
-    filter: JSON.parse(decoder.filter()),
     sealer: new w.Sealer(from - 1, span),
     store,
     manifest: { tables: {} },
@@ -150,7 +149,7 @@ export async function advance(state, { rpc, second, ceiling = Infinity, stall = 
     const tail = await patiently(() => fetchTail({ rpc, decoder: state.decoder, from: next, to: Math.min(finalized, next + WINDOW - 1), maxLogs: WINDOW_LOGS, ...bound(moved), reached, log }));
     const end = tail.to;
     const fetched = Date.now();
-    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: state.filter, floor: next - 1, ceiling: end, ...bound(fetched), reached }));
+    const agreed = await patiently(() => agreedLogs({ b: second, logs: tail.raw, times: tail.times, filter: tail.filter, floor: next - 1, ceiling: end, ...bound(fetched), reached }));
     if (agreed.reason) throw new Error(agreed.reason);
     state.logs += tail.logs;
     state.sealer.push(JSON.stringify(tail.rows));

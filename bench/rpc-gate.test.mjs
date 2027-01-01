@@ -2,6 +2,7 @@
 // Needs pkg/node (scripts/build.sh). PLAY=<dir> runs it against another checkout's web/play.
 //   node --test bench/rpc-gate.test.mjs
 import { test } from "node:test";
+import "./selection.test.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";

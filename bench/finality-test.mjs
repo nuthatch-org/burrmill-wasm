@@ -124,7 +124,7 @@ serve({ "b.test": { finalized: 200, chain: canonical, logs: good, refuse: (f, t)
 await assert.rejects(agreedLogs({ b: B, logs: good, times, filter: {}, floor: 100, ceiling: 195 }), /Internal error/);
 
 // The first RPC's fetch, as Index it asks it, narrows the same way.
-const decoder = { filter: () => "{}", timestamps: () => false, decode: (logs) => JSON.stringify({ rows: {}, logs: JSON.parse(logs).length }) };
+const decoder = { filter: () => JSON.stringify({ address: [good[0].address], topics: [good[0].topics] }), timestamps: () => false, decode: (logs) => JSON.stringify({ rows: {}, logs: JSON.parse(logs).length }) };
 serve({ "a.test": { finalized: 200, chain: canonical, logs: good, refuse: wide(internal) } });
 const tail = await fetchTail({ rpc: A, decoder, from: 101, to: 200 });
 assert.equal(tail.raw.length, good.length);
