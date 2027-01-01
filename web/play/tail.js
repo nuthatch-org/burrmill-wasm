@@ -202,6 +202,8 @@ export async function headerTimes(rpc, blocks, reached = () => {}) {
 export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs = Infinity, since, stall, reached = () => {}, log = () => {} }) {
   if (to < from) return { rows: {}, logs: 0, undecoded: 0, removed: 0, checked: 0, from, to };
   const filter = JSON.parse(decoder.filter());
+  // An empty topic0 OR-list can match every event at the remaining addresses.
+  if (!filter.topics?.[0]?.length) throw new Error("Select at least one event before indexing.");
   const logs = [];
   let next = from;
   const ask = spans(chunk, { since, stall });
@@ -242,5 +244,5 @@ export async function fetchTail({ rpc, decoder, from, to, chunk = 2000, maxLogs 
     checked = sample.length + missing.length;
   }
   const decoded = JSON.parse(decoder.decode(JSON.stringify(logs), JSON.stringify(times)));
-  return { ...decoded, checked, from, to, raw: logs, times };
+  return { ...decoded, checked, from, to, raw: logs, times, filter };
 }
