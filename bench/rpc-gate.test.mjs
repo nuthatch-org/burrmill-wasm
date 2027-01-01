@@ -9,6 +9,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { stub, FROM, TO, ADDRESS } from "./stub-rpc.mjs";
+import "./snapshot.test.mjs";
 
 const w = createRequire(import.meta.url)("../pkg/node/burrmill_wasm.js");
 const play = pathToFileURL(`${resolve(process.env.PLAY ?? new URL("../web/play", import.meta.url).pathname)}/`);
